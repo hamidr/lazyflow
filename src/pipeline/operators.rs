@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::operator::Operator;
 use crate::pull::{
     PullAndThen, PullDrop, PullFilter, PullFlatMap, PullMap, PullPipe, PullScan, PullTake, PullTap,
+    PullTryMap,
 };
 
 use super::Pipe;
@@ -22,6 +23,26 @@ impl<B: Send + 'static> Pipe<B> {
             let child = parent();
             let f = Arc::clone(&f);
             Box::new(PullMap {
+                child,
+                f: move |b| f(b),
+            })
+        })
+    }
+
+    /// Transform each element with a fallible function (may change type).
+    ///
+    /// The first `Err` ends the pipe with that error: the pull that reaches it
+    /// fails and `f` is not called on any later element.
+    pub fn try_map<C: Send + 'static>(
+        self,
+        f: impl Fn(B) -> Result<C, crate::pull::PipeError> + Send + Sync + 'static,
+    ) -> Pipe<C> {
+        let parent = self.factory;
+        let f = Arc::new(f);
+        Pipe::from_factory(move || {
+            let child = parent();
+            let f = Arc::clone(&f);
+            Box::new(PullTryMap {
                 child,
                 f: move |b| f(b),
             })

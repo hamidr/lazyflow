@@ -6,6 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-11-23
+
+### Added
+- **lazyflow**: `Pipe::try_map`, a per-element map whose `Err(PipeError)`
+  ends the pipe with that error. The pull that reaches it fails, and the
+  function is not called on any later element.
+
 ## [0.14.0] - 2026-11-08
 
 ### Changed

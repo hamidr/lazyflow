@@ -302,6 +302,26 @@ impl<A: Send + 'static, B: Send + 'static, F: Fn(A) -> B + Send + 'static> PullO
     }
 }
 
+pub(crate) struct PullTryMap<A, F> {
+    pub(crate) child: Box<dyn PullOperator<A>>,
+    pub(crate) f: F,
+}
+
+impl<A: Send + 'static, B: Send + 'static, F: Fn(A) -> Result<B, PipeError> + Send + 'static>
+    PullOperator<B> for PullTryMap<A, F>
+{
+    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
+        Box::pin(async move {
+            match self.child.next_chunk().await? {
+                Some(chunk) => Ok(Some(
+                    chunk.into_iter().map(&self.f).collect::<Result<_, _>>()?,
+                )),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
 pub(crate) struct PullFilter<B, F> {
     pub(crate) child: Box<dyn PullOperator<B>>,
     pub(crate) f: F,
