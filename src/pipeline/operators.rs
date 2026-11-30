@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::operator::Operator;
 use crate::pull::{
     PullAndThen, PullDrop, PullFilter, PullFlatMap, PullMap, PullPipe, PullScan, PullTake, PullTap,
-    PullTryMap,
+    PullTryFilterMap, PullTryMap,
 };
 
 use super::Pipe;
@@ -63,6 +63,27 @@ impl<B: Send + 'static> Pipe<B> {
                 child,
                 f: move |b| f(b),
                 buf: Vec::new(),
+            })
+        })
+    }
+
+    /// Fused map + filter with a fallible function (may change type).
+    ///
+    /// `Ok(Some(c))` emits `c` and `Ok(None)` drops the element. The first
+    /// `Err` ends the pipe with that error: the pull that reaches it fails and
+    /// `f` is not called on any later element.
+    pub fn try_filter_map<C: Send + 'static>(
+        self,
+        f: impl Fn(B) -> Result<Option<C>, crate::pull::PipeError> + Send + Sync + 'static,
+    ) -> Pipe<C> {
+        let parent = self.factory;
+        let f = Arc::new(f);
+        Pipe::from_factory(move || {
+            let child = parent();
+            let f = Arc::clone(&f);
+            Box::new(PullTryFilterMap {
+                child,
+                f: move |b| f(b),
             })
         })
     }

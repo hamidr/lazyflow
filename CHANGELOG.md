@@ -6,6 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-11-30
+
+### Added
+- **lazyflow**: `Pipe::try_filter_map`, a fused map + filter whose function
+  returns `Result<Option<C>, PipeError>`. `Ok(Some(c))` emits, `Ok(None)`
+  drops the element, and the first `Err` ends the pipe with that error. One
+  pull level where `try_map` followed by `and_then` costs two.
+
 ## [0.14.1] - 2026-11-23
 
 ### Added
