@@ -57,20 +57,44 @@ construction, polling, and drop:
    `StepAction`:
    - `PullChild(slot)` to push a child `StepOperator` onto the driver's heap
      `Vec<Frame>` stack and resume the parent when it yields;
-   - `PushSub(op)` (used by `PullFlatMap`, `PullFlatten`, `PullChain`) to push
-     a dynamically produced sub-pipe onto the same heap stack with pop-on-EOF;
+   - `PushSub(op)` (used by `PullFlatMap`, `PullFlatten`, `PullChain`,
+     `PullHandleError`, `PullRetry`, and `PullBracket`) to push a dynamically
+     produced sub-pipe onto the same heap stack with pop-on-EOF;
    - `Await(fut)` for genuinely async leaves and boundaries (external
-     `PullOperator::next_chunk`, `PullEvalMap`, `PullTimeout`, channels),
-     awaited at O(1) OS stack depth in the driver loop;
+     `PullOperator::next_chunk`, `PullEvalMap`, `PullEvalFilter`,
+     `PullEvalTap`, `PullThrottle`, channels), awaited at O(1) OS stack depth
+     in the driver loop;
    - `Emit(Option<AnyChunk>)` or `Fail(PipeError)` to pop and deliver a result
      to the caller frame.
-4. **Centralized cooperative budget (ADR-005).** `PullDriver` calls
+   Accumulating operators (`PullFoldCollect`, `PullTopN`) pull chunks through
+   `PullChild` in a state-machine loop instead of calling `collect_all`.
+4. **Driver-managed scoped async guards (`PullTimeout`, `PullConcurrently`).**
+   When a `PullTimeout` or `PullConcurrently` frame sits on the heap stack, it
+   registers its deadline (`Instant`) or `bg_error` watch on `PullDriver`.
+   Whenever the driver awaits a leaf `Await(fut)`, it races `fut` against the
+   earliest active deadline and active watches; if a guard trips, the driver
+   unwinds all frames above that guard (LIFO) and delivers `PipeError::Timeout`
+   or the background error to it.
+5. **Direct root driving (`Pipe::into_driver`).** Internal terminals and drain
+   loops (`terminals.rs`, `stream.rs`, `io.rs`, `concurrency.rs`) drive
+   `PullDriver<B>::next_chunk()` directly without a root `Box::pin` per chunk,
+   while `PullDriver<B>` also implements `PullOperator<B>` for boundaries that
+   expect a trait object.
+6. **Centralized cooperative budget (ADR-005).** `PullDriver` calls
    `tokio::task::coop::consume_budget().await` in its single trampoline loop,
    replacing scattered `pull_next` calls across internal pull operators while
    preserving ADR-005's fairness guarantees.
-5. **Iterative operator drop.** `PullDriver::drop` pops frames from its heap
-   stack and drains each frame's owned child `StepOperator`s through an
+7. **Iterative operator drop.** `PullDriver::drop` pops frames LIFO from its
+   heap stack and drains each frame's owned child `StepOperator`s through an
    explicit `Vec` worklist, so dropping a deep chain uses O(1) OS stack.
+   `PullBracket::release`, `PullOnFinalize::finalizer`, and
+   `GuardedPull::_guards` are all synchronous (`src/pipeline/pull_ops.rs:22,
+   677, 707`), and LIFO unwinding ensures inner children drop before their
+   enclosing `PullBracket` releases its resource.
+8. **Single cutover.** Convert all internal pull operators to `PlanNode` and
+   `StepOperator` directly and delete the old recursive internal
+   `PullOperator` implementations in one cutover, with no temporary legacy
+   bridge.
 
 ### Rejected alternatives
 
@@ -85,6 +109,15 @@ construction, polling, and drop:
 - **Fusing only stateless linear stages:** already done in `klisp-lazyflow`
   for `map`/`filter`/`filter_map`, but leaves stateful stages (`take`, `drop`,
   `scan`), `zip`, `chain`, and nested `flat_map` recursive.
+- **Sub-driver `Await` boundary for `PullTimeout` and `PullConcurrently`:**
+  simpler driver loop, but N nested `timeout` or `concurrently` combinators
+  still recurse N frames on the OS stack.
+- **Wrapping `PullDriver<B>` only behind `Box<dyn PullOperator<B>>`:** keeps
+  a per-chunk `Box::pin` allocation at the root even after internal operators
+  stop boxing futures.
+- **Incremental migration via a temporary `LegacyPull` adapter:** avoids a
+  large single diff, but adds temporary bridging code that must be maintained
+  and deleted.
 
 ## Consequences
 
@@ -119,20 +152,3 @@ construction, polling, and drop:
 - **G5 (No throughput cliff):** benchmark `from_iter -> map -> filter -> collect`
   over 1M elements (chunked) before and after; regression is within 10% (or
   faster due to removing per-stage boxed futures).
-
-## Open questions
-
-1. **Finalizer unwinding (`PullBracket`, `PullOnFinalize`, `GuardedPull`):**
-   when `PullDriver` is dropped mid-stream or hits `Fail`, must finalizers run
-   in strict LIFO frame order, and do any finalizers need `.await` on drop?
-2. **`PullOperator` trait compatibility:** should `Pipe::into_pull` still
-   return `Box<dyn PullOperator<B>>` (wrapping `PullDriver<B>` at the root)
-   so terminals and `stream.rs` stay unchanged, or should terminals drive
-   `PullDriver<B>` directly?
-3. **Concurrent `PullZip`:** `PullZip` currently pulls left then right; does
-   any operator require polling two child `StepOperator`s concurrently inside
-   one driver, or do all concurrent combinators (`merge`, `concurrently`)
-   already cross a spawned task boundary?
-4. **Migration granularity:** convert all internal operators in one cutover,
-   or bridge legacy `PullOperator`s as `Await` leaves during incremental
-   conversion (removing the bridge before release)?
