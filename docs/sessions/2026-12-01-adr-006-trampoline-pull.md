@@ -2,7 +2,7 @@
 
 Plan: ADR-006 (Trampoline Pull Execution and Iterative Pipeline Graph)
 
-- [ ] S1 pending p1 work required ADR-006 T1 Core trampoline engine (PlanNode, AnyChunk, StepOperator, PullDriver with scoped async guards, centralized ADR-005 budget, PullOperator impl, and iterative drop) with unit tests
+- [ ] S1 running p1 work required ADR-006 T1 Core trampoline engine (PlanNode, AnyChunk, StepOperator, PullDriver with scoped async guards, centralized ADR-005 budget, PullOperator impl, and iterative drop) with unit tests
 - [ ] S2 pending p1 work required ADR-006 T2 Single cutover of Pipe<B>, all internal pull operators, and direct Pipe::into_driver() terminals/drains; delete old recursive internal PullOperator impls; TDD red->green tests for G1, G2, G3 and nested timeout/concurrently guards (after: S1)
 - [ ] S3 pending p1 work required ADR-006 T3 Benchmark from_iter -> map -> filter -> collect over 1M elements against parent baseline, tune if regression exceeds 10%, and record figures in ADR-006 (after: S2)
 - [ ] S4 pending p1 gate required ADR-006 G1 cargo test trampoline_deep_linear_10000_on_256k_stack passes on a 256 KiB thread in debug mode (after: S2)
