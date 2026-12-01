@@ -15,11 +15,13 @@ pub(crate) mod pull_ops;
 mod terminals;
 mod time;
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub use fixpoint::Round;
 
-use crate::pull::{PipeError, PullOperator};
+use crate::pull::PipeError;
+use crate::trampoline::{PlanNode, PullDriver, StepOperator};
 
 /// Handle for emitting elements from [`Pipe::generate`].
 pub struct Emitter<B> {
@@ -63,25 +65,64 @@ impl<B: Send + 'static> Emitter<B> {
 /// assert_eq!(result, vec![12, 14, 16]);
 /// ```
 pub struct Pipe<B: Send + 'static> {
-    pub(crate) factory: Arc<dyn Fn() -> Box<dyn PullOperator<B>> + Send + Sync>,
+    pub(crate) plan: Arc<PlanNode>,
+    _marker: PhantomData<fn() -> B>,
 }
 
 impl<B: Send + 'static> Clone for Pipe<B> {
     fn clone(&self) -> Self {
         Self {
-            factory: Arc::clone(&self.factory),
+            plan: Arc::clone(&self.plan),
+            _marker: PhantomData,
         }
     }
 }
 
 impl<B: Send + 'static> Pipe<B> {
-    /// Internal: create a pipe from a factory closure.
-    pub(crate) fn from_factory(
-        f: impl Fn() -> Box<dyn PullOperator<B>> + Send + Sync + 'static,
-    ) -> Self {
+    pub(crate) fn from_plan(plan: Arc<PlanNode>) -> Self {
         Self {
-            factory: Arc::new(f),
+            plan,
+            _marker: PhantomData,
         }
+    }
+
+    pub(crate) fn from_leaf(
+        build: impl Fn() -> Box<dyn StepOperator> + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_plan(PlanNode::leaf(build))
+    }
+
+    pub(crate) fn from_unary(
+        upstream: Arc<PlanNode>,
+        build: impl Fn(Box<dyn StepOperator>) -> Box<dyn StepOperator> + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_plan(PlanNode::unary(upstream, build))
+    }
+
+    pub(crate) fn from_binary(
+        left: Arc<PlanNode>,
+        right: Arc<PlanNode>,
+        build: impl Fn(Box<dyn StepOperator>, Box<dyn StepOperator>) -> Box<dyn StepOperator>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self::from_plan(PlanNode::binary(left, right, build))
+    }
+
+    pub(crate) fn from_nary(
+        inputs: Vec<Arc<PlanNode>>,
+        build: impl Fn(Vec<Box<dyn StepOperator>>) -> Box<dyn StepOperator> + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_plan(PlanNode::nary(inputs, build))
+    }
+
+    pub(crate) fn into_step(self) -> Box<dyn StepOperator> {
+        PlanNode::materialize(&self.plan)
+    }
+
+    pub(crate) fn into_driver(self) -> PullDriver<B> {
+        PullDriver::from_plan(&self.plan)
     }
 }
 
@@ -806,7 +847,11 @@ mod tests {
 
     #[tokio::test]
     async fn from_pull_factory() {
-        let pipe = Pipe::from_pull(|| Box::new(crate::pull::PullSource::new(vec![1, 2, 3])));
+        let pipe = Pipe::from_pull(|| {
+            Box::new(PullDriver::<i32>::new(Box::new(
+                crate::pull::PullSource::new(vec![1, 2, 3]),
+            )))
+        });
         // Clone the pipe and collect from both
         let clone = pipe.clone();
         let a = pipe.collect().await.unwrap();
@@ -1416,7 +1461,9 @@ mod tests {
     async fn flatten_nested_pipes() {
         let inner1 = Pipe::from_iter(vec![1, 2]);
         let inner2 = Pipe::from_iter(vec![3, 4, 5]);
-        let outer = Pipe::from_pull_once(crate::pull::PullSource::new(vec![inner1, inner2]));
+        let outer = Pipe::from_pull_once(PullDriver::<Pipe<i32>>::new(Box::new(
+            crate::pull::PullSource::new(vec![inner1, inner2]),
+        )));
         let result = outer.flatten().collect().await.unwrap();
         assert_eq!(result, vec![1, 2, 3, 4, 5]);
     }

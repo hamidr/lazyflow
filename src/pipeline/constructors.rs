@@ -3,7 +3,10 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::pull::{ArcSource, PipeError, PullIterate, PullOperator, PullSource, PullUnfold};
+use crate::pull::{
+    ArcSource, ErrorSource, PipeError, PullIterate, PullOperator, PullSource, PullUnfold,
+};
+use crate::trampoline::{ExternalPullStep, StepOperator};
 
 use super::pull_ops::PullRepeatWith;
 use super::{Emitter, Pipe};
@@ -16,7 +19,7 @@ impl<B: Send + 'static> Pipe<B> {
         B: Clone + Sync,
     {
         let data: Arc<[B]> = items.into_iter().collect::<Vec<B>>().into();
-        Self::from_factory(move || Box::new(ArcSource::new(Arc::clone(&data))))
+        Self::from_leaf(move || Box::new(ArcSource::new(Arc::clone(&data))))
     }
 
     /// Create a stream of one element.
@@ -25,12 +28,12 @@ impl<B: Send + 'static> Pipe<B> {
         B: Clone + Sync,
     {
         let data: Arc<[B]> = Arc::from(vec![item]);
-        Self::from_factory(move || Box::new(ArcSource::new(Arc::clone(&data))))
+        Self::from_leaf(move || Box::new(ArcSource::new(Arc::clone(&data))))
     }
 
     /// Create an empty stream.
     pub fn empty() -> Self {
-        Self::from_factory(|| Box::new(PullSource::<B>::empty()))
+        Self::from_leaf(|| Box::new(PullSource::<B>::empty()))
     }
 
     /// Lazy generation from a seed. Produces elements until `step` returns `None`.
@@ -40,7 +43,7 @@ impl<B: Send + 'static> Pipe<B> {
     ) -> Self {
         type StepFn<S, B> = Arc<dyn Fn(&mut S) -> Option<B> + Send + Sync>;
         let step: StepFn<S, B> = Arc::new(step);
-        Self::from_factory(move || {
+        Self::from_leaf(move || {
             let seed = seed.clone();
             let step = Arc::clone(&step);
             Box::new(PullUnfold::new(seed, move |s: &mut S| step(s)))
@@ -53,7 +56,7 @@ impl<B: Send + 'static> Pipe<B> {
         B: Clone + Sync,
     {
         let step: Arc<dyn Fn(&B) -> B + Send + Sync> = Arc::new(step);
-        Self::from_factory(move || {
+        Self::from_leaf(move || {
             let init = init.clone();
             let step = Arc::clone(&step);
             Box::new(PullIterate::new(init, move |b: &B| step(b)))
@@ -71,7 +74,7 @@ impl<B: Send + 'static> Pipe<B> {
     /// Infinite stream from a factory function called for each element.
     pub fn repeat_with(f: impl Fn() -> B + Send + Sync + 'static) -> Self {
         let f: Arc<dyn Fn() -> B + Send + Sync> = Arc::new(f);
-        Self::from_factory(move || {
+        Self::from_leaf(move || {
             let f = Arc::clone(&f);
             Box::new(PullRepeatWith {
                 f: Box::new(move || f()),
@@ -88,7 +91,7 @@ impl<B: Send + 'static> Pipe<B> {
     pub fn from_pull(
         factory: impl Fn() -> Box<dyn PullOperator<B>> + Send + Sync + 'static,
     ) -> Self {
-        Self::from_factory(factory)
+        Self::from_leaf(move || Box::new(ExternalPullStep::new(factory())))
     }
 
     /// Create a stream from a single [`PullOperator`] instance.
@@ -99,9 +102,9 @@ impl<B: Send + 'static> Pipe<B> {
     pub fn from_pull_once(op: impl PullOperator<B> + 'static) -> Self {
         let slot: Arc<std::sync::Mutex<Option<Box<dyn PullOperator<B>>>>> =
             Arc::new(std::sync::Mutex::new(Some(Box::new(op))));
-        Self::from_factory(move || match slot.lock().unwrap().take() {
-            Some(op) => op,
-            None => Box::new(crate::pull::ErrorSource::new(PipeError::Custom(
+        Self::from_leaf(move || match slot.lock().unwrap().take() {
+            Some(op) => Box::new(ExternalPullStep::new(op)) as Box<dyn StepOperator>,
+            None => Box::new(ErrorSource::new(PipeError::Custom(
                 "from_pull_once: operator already consumed (Pipe was cloned and both materialized)"
                     .into(),
             ))),
@@ -127,7 +130,7 @@ impl<B: Send + 'static> Pipe<B> {
         Fut: Future<Output = Result<(), PipeError>> + Send + 'static,
     {
         let f = Arc::new(f);
-        Self::from_factory(move || {
+        Self::from_leaf(move || {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(2);
             let f = Arc::clone(&f);
             let handle = tokio::spawn(async move {
@@ -139,10 +142,9 @@ impl<B: Send + 'static> Pipe<B> {
                 })
                 .await;
             });
-            Box::new(crate::channel::ChunkResultReceiver::new(
-                rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::ChunkResultReceiver::new(rx, handle.abort_handle()),
+            )))
         })
     }
 
@@ -176,12 +178,15 @@ impl<B: Send + 'static> Pipe<B> {
             Arc::new(std::sync::Mutex::new(Some(Box::new(move |emitter| {
                 Box::pin(f(emitter))
             }))));
-        Self::from_factory(move || {
+        Self::from_leaf(move || {
             let f = match slot.lock().unwrap().take() {
                 Some(f) => f,
-                None => return Box::new(crate::pull::ErrorSource::new(
-                    PipeError::Custom("generate_once: generator already consumed (Pipe was cloned and both materialized)".into()),
-                )) as Box<dyn PullOperator<B>>,
+                None => {
+                    return Box::new(ErrorSource::new(PipeError::Custom(
+                        "generate_once: generator already consumed (Pipe was cloned and both materialized)"
+                            .into(),
+                    ))) as Box<dyn StepOperator>;
+                }
             };
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(2);
             let handle = tokio::spawn(async move {
@@ -193,10 +198,9 @@ impl<B: Send + 'static> Pipe<B> {
                 })
                 .await;
             });
-            Box::new(crate::channel::ChunkResultReceiver::new(
-                rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::ChunkResultReceiver::new(rx, handle.abort_handle()),
+            )))
         })
     }
 }
@@ -207,11 +211,6 @@ impl Pipe<tokio::time::Instant> {
     /// The first element is emitted immediately.
     pub fn interval(period: std::time::Duration) -> Self {
         use super::pull_ops::PullInterval;
-        Self::from_factory(move || {
-            Box::new(PullInterval {
-                interval: tokio::time::interval(period),
-                chunk_size: 1,
-            })
-        })
+        Self::from_leaf(move || Box::new(PullInterval::new(tokio::time::interval(period), 1)))
     }
 }

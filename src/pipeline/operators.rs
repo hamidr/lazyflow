@@ -1,5 +1,6 @@
 //! Synchronous operators that transform pipe elements.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::operator::Operator;
@@ -7,6 +8,7 @@ use crate::pull::{
     PullAndThen, PullDrop, PullFilter, PullFlatMap, PullMap, PullPipe, PullScan, PullTake, PullTap,
     PullTryFilterMap, PullTryMap,
 };
+use crate::trampoline::{ExternalPullStep, PullDriver};
 
 use super::Pipe;
 use super::pull_ops::{
@@ -17,14 +19,13 @@ use super::pull_ops::{
 impl<B: Send + 'static> Pipe<B> {
     /// Transform each element (may change type).
     pub fn map<C: Send + 'static>(self, f: impl Fn(B) -> C + Send + Sync + 'static) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullMap {
-                child,
+                child: Some(child),
                 f: move |b| f(b),
+                _marker: PhantomData::<fn(B) -> C>,
             })
         })
     }
@@ -38,14 +39,13 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(B) -> Result<C, crate::pull::PipeError> + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullTryMap {
-                child,
+                child: Some(child),
                 f: move |b| f(b),
+                _marker: PhantomData::<fn(B) -> C>,
             })
         })
     }
@@ -55,15 +55,14 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(B) -> Option<C> + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullAndThen {
-                child,
+                child: Some(child),
                 f: move |b| f(b),
                 buf: Vec::new(),
+                _marker: PhantomData::<fn(B) -> C>,
             })
         })
     }
@@ -78,14 +77,13 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(B) -> Result<Option<C>, crate::pull::PipeError> + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullTryFilterMap {
-                child,
+                child: Some(child),
                 f: move |b| f(b),
+                _marker: PhantomData::<fn(B) -> C>,
             })
         })
     }
@@ -95,12 +93,10 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(B) -> Pipe<C> + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
-            Box::new(PullFlatMap::new(child, move |b| f(b)))
+            Box::new(PullFlatMap::<B, C, _>::new(child, move |b| f(b)))
         })
     }
 
@@ -110,58 +106,54 @@ impl<B: Send + 'static> Pipe<B> {
         init: S,
         f: impl Fn(&mut S, B) -> C + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         type ScanFn<S, B, C> = Arc<dyn Fn(&mut S, B) -> C + Send + Sync>;
         let f: ScanFn<S, B, C> = Arc::new(f);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             let state = init.clone();
             let f = Arc::clone(&f);
             Box::new(PullScan {
-                child,
+                child: Some(child),
                 state,
                 f: move |s: &mut S, b: B| f(s, b),
+                _marker: PhantomData::<fn(B) -> C>,
             })
         })
     }
 
     /// Apply an async [`Operator`] to each element (may change type).
     pub fn pipe<C: Send + 'static, T: Operator<B, C> + Sync + 'static>(self, op: T) -> Pipe<C> {
-        let parent = self.factory;
         let op: Arc<dyn Operator<B, C> + Send + Sync> = Arc::new(op);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             Box::new(PullPipe {
                 operator: Arc::clone(&op),
-                child,
+                child: Some(child),
+                awaiting: false,
             })
         })
     }
 
     /// Keep elements matching the predicate.
     pub fn filter(self, f: impl Fn(&B) -> bool + Send + Sync + 'static) -> Self {
-        let parent = self.factory;
         let f: Arc<dyn Fn(&B) -> bool + Send + Sync> = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
+        Self::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullFilter {
-                child,
+                child: Some(child),
                 f: move |b: &B| f(b),
+                _marker: PhantomData::<fn(&B)>,
             })
         })
     }
 
     /// Side-effect on each element, pass through unchanged.
     pub fn tap(self, f: impl Fn(&B) + Send + Sync + 'static) -> Self {
-        let parent = self.factory;
         let f: Arc<dyn Fn(&B) + Send + Sync> = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
+        Self::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullTap {
-                child,
+                child: Some(child),
                 f: move |b: &B| f(b),
+                _marker: PhantomData::<fn(&B)>,
             })
         })
     }
@@ -176,12 +168,11 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(B) -> Pipe<C> + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             let (out_tx, out_rx) =
                 tokio::sync::mpsc::channel::<Result<Vec<C>, crate::pull::PipeError>>(2);
-            let mut outer = parent();
+            let mut outer = PullDriver::<B>::new(child);
             let f = Arc::clone(&f);
 
             let handle = tokio::spawn(async move {
@@ -204,8 +195,8 @@ impl<B: Send + 'static> Pipe<B> {
                                     let tx = out_tx.clone();
                                     let h = tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
-                                            let mut pull = inner.into_pull();
-                                            super::concurrency::drain_to_channel(&mut *pull, &tx)
+                                            let mut driver = inner.into_driver();
+                                            super::concurrency::drain_to_channel(&mut driver, &tx)
                                                 .await;
                                         })
                                         .await;
@@ -220,18 +211,14 @@ impl<B: Send + 'static> Pipe<B> {
                             }
                         }
                     }
-                    // Let the last inner task finish naturally.
-                    // It holds a tx clone, so the channel stays open
-                    // until it completes.
                     drop(current_handle);
                 })
                 .await;
             });
 
-            Box::new(crate::channel::ChunkResultReceiver::new(
-                out_rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::ChunkResultReceiver::new(out_rx, handle.abort_handle()),
+            )))
         })
     }
 
@@ -245,11 +232,12 @@ impl<B: Send + 'static> Pipe<B> {
     /// The pipe returns `None` on the next pull after cancellation,
     /// allowing downstream to drain naturally instead of aborting.
     pub fn with_cancel(self, token: crate::cancel::CancelToken) -> Self {
-        let parent = self.factory;
-        Self::from_factory(move || {
-            let child = parent();
+        Self::from_unary(self.plan, move |child| {
             let token = token.clone();
-            Box::new(crate::cancel::PullCancel { child, token })
+            Box::new(crate::cancel::PullCancel {
+                child: Some(child),
+                token,
+            })
         })
     }
 
@@ -262,16 +250,13 @@ impl<B: Send + 'static> Pipe<B> {
         name: impl Into<String>,
         on_chunk: impl Fn(&crate::meter::MeterStats) + Send + Sync + 'static,
     ) -> Self {
-        let parent = self.factory;
         let name = name.into();
-        let on_chunk: std::sync::Arc<dyn Fn(&crate::meter::MeterStats) + Send + Sync> =
-            std::sync::Arc::new(on_chunk);
-        Self::from_factory(move || {
-            let child = parent();
+        let on_chunk: Arc<dyn Fn(&crate::meter::MeterStats) + Send + Sync> = Arc::new(on_chunk);
+        Self::from_unary(self.plan, move |child| {
             let name = name.clone();
-            let on_chunk = std::sync::Arc::clone(&on_chunk);
+            let on_chunk = Arc::clone(&on_chunk);
             Box::new(crate::meter::PullMeter {
-                child,
+                child: Some(child),
                 on_chunk: Box::new(move |s| on_chunk(s)),
                 stats: crate::meter::MeterStats {
                     name,
@@ -280,58 +265,57 @@ impl<B: Send + 'static> Pipe<B> {
                     completed: false,
                     errored: false,
                 },
+                _marker: PhantomData::<fn() -> B>,
             })
         })
     }
 
     /// Take the first `n` elements.
     pub fn take(self, n: usize) -> Self {
-        let parent = self.factory;
-        Self::from_factory(move || {
+        Self::from_unary(self.plan, move |child| {
             Box::new(PullTake {
-                child: parent(),
+                child: Some(child),
                 remaining: n,
+                _marker: PhantomData::<fn() -> B>,
             })
         })
     }
 
     /// Skip the first `n` elements.
     pub fn skip(self, n: usize) -> Self {
-        let parent = self.factory;
-        Self::from_factory(move || {
+        Self::from_unary(self.plan, move |child| {
             Box::new(PullDrop {
-                child: parent(),
+                child: Some(child),
                 remaining: n,
+                _marker: PhantomData::<fn() -> B>,
             })
         })
     }
 
     /// Take elements while predicate holds, then stop.
     pub fn take_while(self, f: impl Fn(&B) -> bool + Send + Sync + 'static) -> Self {
-        let parent = self.factory;
         let f: Arc<dyn Fn(&B) -> bool + Send + Sync> = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
+        Self::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullTakeWhile {
-                child,
+                child: Some(child),
                 f: move |b: &B| f(b),
                 done: false,
+                _marker: PhantomData::<fn(&B)>,
             })
         })
     }
 
     /// Skip elements while predicate holds, then pass through.
     pub fn skip_while(self, f: impl Fn(&B) -> bool + Send + Sync + 'static) -> Self {
-        let parent = self.factory;
         let f: Arc<dyn Fn(&B) -> bool + Send + Sync> = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
+        Self::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullSkipWhile {
-                child,
+                child: Some(child),
                 f: move |b: &B| f(b),
                 skipping: true,
+                _marker: PhantomData::<fn(&B)>,
             })
         })
     }
@@ -342,8 +326,9 @@ impl<B: Send + 'static> Pipe<B> {
     /// is chunked.
     pub fn chunks(self, size: usize) -> Pipe<Vec<B>> {
         let size = size.max(1);
-        let parent = self.factory;
-        Pipe::from_factory(move || Box::new(PullChunks::new(parent(), size)))
+        Pipe::from_unary(self.plan, move |child| {
+            Box::new(PullChunks::<B>::new(child, size))
+        })
     }
 
     /// Emit overlapping windows of `size` elements.
@@ -357,10 +342,9 @@ impl<B: Send + 'static> Pipe<B> {
         B: Clone + Sync,
     {
         let size = size.max(1);
-        let parent = self.factory;
-        Pipe::from_factory(move || {
-            Box::new(PullSlidingWindow {
-                child: parent(),
+        Pipe::from_unary(self.plan, move |child| {
+            Box::new(PullSlidingWindow::<B> {
+                child: Some(child),
                 size,
                 buffer: std::collections::VecDeque::with_capacity(size),
                 done: false,
@@ -387,12 +371,10 @@ impl<B: Send + 'static> Pipe<B> {
 
     /// Sequential composition: all elements of `self`, then all elements of `other`.
     pub fn chain(self, other: Pipe<B>) -> Self {
-        let first = self.factory;
-        let second = other.factory;
-        Self::from_factory(move || {
+        Self::from_binary(self.plan, other.plan, |first, second| {
             Box::new(PullChain {
-                first: Some(first()),
-                second: Some(second()),
+                first: Some(first),
+                second: Some(second),
             })
         })
     }
@@ -404,9 +386,9 @@ impl<B: Send + 'static> Pipe<B> {
     /// is chunked, and a slow source is waited for, not skipped. When one
     /// pipe exhausts, remaining elements from the other are drained.
     pub fn interleave(self, other: Pipe<B>) -> Self {
-        let left = self.factory;
-        let right = other.factory;
-        Self::from_factory(move || Box::new(PullInterleave::new(left(), right())))
+        Self::from_binary(self.plan, other.plan, |left, right| {
+            Box::new(PullInterleave::<B>::new(left, right))
+        })
     }
 
     /// Insert a separator between every two elements.
@@ -417,12 +399,10 @@ impl<B: Send + 'static> Pipe<B> {
         B: Clone + Sync,
     {
         let sep = Arc::new(separator);
-        let parent = self.factory;
-        Self::from_factory(move || {
-            let sep = Arc::clone(&sep);
+        Self::from_unary(self.plan, move |child| {
             Box::new(PullIntersperse {
-                child: parent(),
-                separator: sep,
+                child: Some(child),
+                separator: Arc::clone(&sep),
                 buffer: Vec::new(),
                 first: true,
                 done: false,
@@ -500,13 +480,11 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         key: impl Fn(&B) -> K + Send + Sync + 'static,
     ) -> Pipe<(K, Vec<B>)> {
-        let parent = self.factory;
         let key = Arc::new(key);
-        Pipe::from_factory(move || {
-            let child = parent();
+        Pipe::from_unary(self.plan, move |child| {
             let key = Arc::clone(&key);
             Box::new(super::pull_ops::PullGroupAdjacentBy {
-                child,
+                child: Some(child),
                 key_fn: Box::new(move |b: &B| key(b)),
                 current_key: None,
                 current_group: Vec::new(),
@@ -546,15 +524,15 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         transform: impl Fn(Vec<B>) -> Result<Vec<C>, crate::pull::PipeError> + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         #[allow(clippy::type_complexity)]
         let transform: Arc<
             dyn Fn(Vec<B>) -> Result<Vec<C>, crate::pull::PipeError> + Send + Sync,
         > = Arc::new(transform);
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             Box::new(super::pull_ops::PullFoldCollect {
-                child: parent(),
+                child: Some(child),
                 transform: Arc::clone(&transform),
+                buffer: Vec::new(),
                 done: false,
             })
         })
@@ -574,11 +552,10 @@ impl<B: Send + 'static> Pipe<B> {
         k: usize,
         key: impl Fn(&B) -> K + Send + Sync + 'static,
     ) -> Self {
-        let parent = self.factory;
         let key: Arc<dyn Fn(&B) -> K + Send + Sync> = Arc::new(key);
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             Box::new(super::pull_ops::PullTopN {
-                child: parent(),
+                child: Some(child),
                 k,
                 key_fn: Arc::clone(&key),
                 heap: std::collections::BinaryHeap::new(),
@@ -601,8 +578,9 @@ impl<B: Send + 'static> Pipe<B> {
     /// Unlike normal error propagation which stops the pipe, `attempt`
     /// converts errors into elements so the pipe continues.
     pub fn attempt(self) -> Pipe<Result<B, crate::pull::PipeError>> {
-        let parent = self.factory;
-        Pipe::from_factory(move || Box::new(super::pull_ops::PullAttempt::new(parent())))
+        Pipe::from_unary(self.plan, |child| {
+            Box::new(super::pull_ops::PullAttempt::<B>::new(child))
+        })
     }
 
     /// Wrap each element in `Some`, then emit `None` at the end.
@@ -610,11 +588,11 @@ impl<B: Send + 'static> Pipe<B> {
     /// Paired with [`un_none_terminate`](Pipe::<Option<B>>::un_none_terminate)
     /// for Option-based stream termination protocols.
     pub fn none_terminate(self) -> Pipe<Option<B>> {
-        let parent = self.factory;
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, |child| {
             Box::new(super::pull_ops::PullNoneTerminate {
-                child: parent(),
+                child: Some(child),
                 done: false,
+                _marker: PhantomData::<fn() -> B>,
             })
         })
     }
@@ -623,7 +601,8 @@ impl<B: Send + 'static> Pipe<B> {
 /// Unwrap `Option`-wrapped elements, stopping at the first `None`.
 impl<B: Send + 'static> Pipe<Option<B>> {
     pub fn un_none_terminate(self) -> Pipe<B> {
-        let parent = self.factory;
-        Pipe::from_factory(move || Box::new(super::pull_ops::PullUnNoneTerminate::new(parent())))
+        Pipe::from_unary(self.plan, |child| {
+            Box::new(super::pull_ops::PullUnNoneTerminate::<B>::new(child))
+        })
     }
 }

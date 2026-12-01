@@ -10,7 +10,9 @@
 //!     .map(|x| x * 10);
 //! ```
 
-use crate::pull::{ChunkFut, PullOperator};
+use std::marker::PhantomData;
+
+use crate::trampoline::{StepAction, StepInput, StepOperator, pack_chunk, unpack_chunk};
 
 /// Statistics reported by a metered pipe stage.
 #[derive(Debug, Clone)]
@@ -28,39 +30,56 @@ pub struct MeterStats {
 }
 
 pub(crate) struct PullMeter<B: Send + 'static> {
-    pub(crate) child: Box<dyn PullOperator<B>>,
+    pub(crate) child: Option<Box<dyn StepOperator>>,
     pub(crate) on_chunk: Box<dyn Fn(&MeterStats) + Send>,
     pub(crate) stats: MeterStats,
+    pub(crate) _marker: PhantomData<fn() -> B>,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullMeter<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            match self.child.next_chunk().await {
-                Ok(Some(chunk)) => {
-                    self.stats.elements += chunk.len() as u64;
-                    self.stats.chunks += 1;
-                    (self.on_chunk)(&self.stats);
-                    Ok(Some(chunk))
-                }
-                Ok(None) => {
-                    self.stats.completed = true;
-                    (self.on_chunk)(&self.stats);
-                    Ok(None)
-                }
-                Err(e) => {
-                    self.stats.errored = true;
-                    (self.on_chunk)(&self.stats);
-                    Err(e)
-                }
+impl<B: Send + 'static> StepOperator for PullMeter<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) => {
+                let items = unpack_chunk::<B>(chunk);
+                self.stats.elements += items.len() as u64;
+                self.stats.chunks += 1;
+                (self.on_chunk)(&self.stats);
+                StepAction::Emit(Some(pack_chunk(items)))
             }
-        })
+            StepInput::Chunk(None) => {
+                self.stats.completed = true;
+                (self.on_chunk)(&self.stats);
+                StepAction::Emit(None)
+            }
+            StepInput::Error(e) => {
+                self.stats.errored = true;
+                (self.on_chunk)(&self.stats);
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::pipeline::Pipe;
     use std::sync::{Arc, Mutex};
 
@@ -89,7 +108,7 @@ mod tests {
 
     #[tokio::test]
     async fn meter_reports_errors() {
-        use crate::pull::ChunkFut;
+        use crate::pull::{ChunkFut, PullOperator};
 
         struct Fail;
         impl PullOperator<i64> for Fail {

@@ -1,15 +1,16 @@
 //! Time-based operators: timeout, throttle, debounce, chunks_timeout.
 
+use crate::trampoline::{ExternalPullStep, PullDriver};
+
 use super::Pipe;
 use super::pull_ops::{PullThrottle, PullTimeout};
 
 impl<B: Send + 'static> Pipe<B> {
     /// Fail if a single pull takes longer than `duration`.
     pub fn timeout(self, duration: std::time::Duration) -> Self {
-        let parent = self.factory;
-        Self::from_factory(move || {
+        Self::from_unary(self.plan, move |child| {
             Box::new(PullTimeout {
-                child: parent(),
+                child: Some(child),
                 duration,
             })
         })
@@ -30,8 +31,9 @@ impl<B: Send + 'static> Pipe<B> {
     /// spaced by `duration`. Runs inline (no background task) -- sleeps
     /// during pull if the rate limit has not elapsed.
     pub fn throttle(self, duration: std::time::Duration) -> Self {
-        let parent = self.factory;
-        Self::from_factory(move || Box::new(PullThrottle::new(parent(), duration)))
+        Self::from_unary(self.plan, move |child| {
+            Box::new(PullThrottle::<B>::new(child, duration))
+        })
     }
 
     /// Emit an element only after `duration` of silence.
@@ -41,10 +43,9 @@ impl<B: Send + 'static> Pipe<B> {
     /// source it is emitted at once. Emitting does not cancel an in-flight
     /// upstream pull. Spawns a background task at materialization.
     pub fn debounce(self, duration: std::time::Duration) -> Self {
-        let parent = self.factory;
-        Self::from_factory(move || {
+        Self::from_unary(self.plan, move |child| {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<B, crate::pull::PipeError>>(1);
-            let mut root = parent();
+            let mut root = PullDriver::<B>::new(child);
 
             let handle = tokio::spawn(async move {
                 let report_tx = tx.clone();
@@ -52,10 +53,8 @@ impl<B: Send + 'static> Pipe<B> {
                     let mut latest: Option<B> = None;
 
                     loop {
-                        // A pull may own consumed data while pending. The
-                        // quiet timer must emit around that same future
-                        // rather than cancel it.
-                        let mut next_chunk = root.next_chunk();
+                        let next_chunk = root.next_chunk();
+                        tokio::pin!(next_chunk);
                         let result = loop {
                             if latest.is_none() {
                                 break (&mut next_chunk).await;
@@ -98,10 +97,9 @@ impl<B: Send + 'static> Pipe<B> {
                 .await;
             });
 
-            Box::new(crate::channel::TaskResultReceiver::new(
-                rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::TaskResultReceiver::new(rx, handle.abort_handle()),
+            )))
         })
     }
 
@@ -112,13 +110,10 @@ impl<B: Send + 'static> Pipe<B> {
     /// has accumulated. Timer flushes do not cancel an in-flight upstream
     /// pull. Spawns a background task at materialization.
     pub fn chunks_timeout(self, max_size: usize, timeout: std::time::Duration) -> Pipe<Vec<B>> {
-        // An empty batch would make no progress; size zero means one, as
-        // in chunks().
         let max_size = max_size.max(1);
-        let parent = self.factory;
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, crate::pull::PipeError>>(2);
-            let mut root = parent();
+            let mut root = PullDriver::<B>::new(child);
             let handle = tokio::spawn(async move {
                 let report_tx = tx.clone();
                 crate::panic::report_panic(&report_tx, async move {
@@ -127,7 +122,6 @@ impl<B: Send + 'static> Pipe<B> {
                     tokio::pin!(deadline);
 
                     loop {
-                        // Flush any complete batches already buffered.
                         while batch.len() >= max_size {
                             let ready = batch.drain(..max_size).collect();
                             if tx.send(Ok(ready)).await.is_err() {
@@ -135,9 +129,8 @@ impl<B: Send + 'static> Pipe<B> {
                             }
                         }
 
-                        // A pull may own consumed data while pending. Timer ticks
-                        // must resume that same future rather than cancel it.
-                        let mut next_chunk = root.next_chunk();
+                        let next_chunk = root.next_chunk();
+                        tokio::pin!(next_chunk);
                         let result = loop {
                             tokio::select! {
                                 biased;
@@ -175,10 +168,9 @@ impl<B: Send + 'static> Pipe<B> {
                 .await;
             });
 
-            Box::new(crate::channel::TaskResultReceiver::new(
-                rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::TaskResultReceiver::new(rx, handle.abort_handle()),
+            )))
         })
     }
 }

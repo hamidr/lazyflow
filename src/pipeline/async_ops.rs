@@ -2,10 +2,12 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::pull::{PipeError, PullOperator};
+use crate::pull::PipeError;
 use crate::task::OwnedTask;
+use crate::trampoline::{ExternalPullStep, PullDriver};
 
 use super::Pipe;
 use super::pull_ops::{PullEvalFilter, PullEvalMap, PullEvalTap};
@@ -19,14 +21,13 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(B) -> Fut + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Pipe::from_factory(move || {
-            let child = parent();
-            let f = Arc::clone(&f);
+        Pipe::from_unary(self.plan, move |child| {
             Box::new(PullEvalMap {
-                child,
-                f: move |b| f(b),
+                child: Some(child),
+                f: Arc::clone(&f),
+                awaiting: false,
+                _marker: PhantomData::<fn(B) -> C>,
             })
         })
     }
@@ -36,14 +37,13 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(&B) -> Fut + Send + Sync + 'static,
     ) -> Self {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
-            let f = Arc::clone(&f);
+        Self::from_unary(self.plan, move |child| {
             Box::new(PullEvalFilter {
-                child,
-                f: move |b: &B| f(b),
+                child: Some(child),
+                f: Arc::clone(&f),
+                awaiting: false,
+                _marker: PhantomData::<fn(&B)>,
             })
         })
     }
@@ -58,14 +58,13 @@ impl<B: Send + 'static> Pipe<B> {
     where
         B: Sync,
     {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
-            let f = Arc::clone(&f);
+        Self::from_unary(self.plan, move |child| {
             Box::new(PullEvalTap {
-                child,
-                f: move |b: &B| f(b),
+                child: Some(child),
+                f: Arc::clone(&f),
+                awaiting: false,
+                _marker: PhantomData::<fn(&B)>,
             })
         })
     }
@@ -85,12 +84,11 @@ impl<B: Send + 'static> Pipe<B> {
         concurrency: usize,
         f: impl Fn(B) -> Fut + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
         let concurrency = concurrency.max(1);
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<C, PipeError>>(concurrency);
-            let root = parent();
+            let root = PullDriver::<B>::new(child);
             let f = Arc::clone(&f);
 
             let handle = tokio::spawn(async move {
@@ -102,10 +100,9 @@ impl<B: Send + 'static> Pipe<B> {
                 .await;
             });
 
-            Box::new(crate::channel::TaskResultReceiver::new(
-                out_rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::TaskResultReceiver::new(out_rx, handle.abort_handle()),
+            )))
         })
     }
 
@@ -122,12 +119,11 @@ impl<B: Send + 'static> Pipe<B> {
         concurrency: usize,
         f: impl Fn(B) -> Fut + Send + Sync + 'static,
     ) -> Pipe<C> {
-        let parent = self.factory;
         let f = Arc::new(f);
         let concurrency = concurrency.max(1);
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<C, PipeError>>(concurrency);
-            let mut root = parent();
+            let mut root = PullDriver::<B>::new(child);
             let f = Arc::clone(&f);
 
             let handle = tokio::spawn(async move {
@@ -161,7 +157,6 @@ impl<B: Send + 'static> Pipe<B> {
                                 }
                             }
                             Ok(None) => {
-                                // Source exhausted -- wait for remaining workers
                                 drop(out_tx);
                                 while workers.join_next().await.is_some() {}
                                 return;
@@ -177,23 +172,15 @@ impl<B: Send + 'static> Pipe<B> {
                 .await;
             });
 
-            Box::new(crate::channel::TaskResultReceiver::new(
-                out_rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::TaskResultReceiver::new(out_rx, handle.abort_handle()),
+            )))
         })
     }
 }
 
-/// Runs `f` over `root` with at most `concurrency` results in flight and
-/// sends them to `out_tx` in input order.
-///
-/// A finished result is emitted while the next upstream pull is still
-/// pending, and that pull is resumed afterwards rather than restarted:
-/// it may already own consumed data. An upstream failure is reported
-/// after the results of the items that preceded it.
 async fn ordered_window<B, C, F, Fut>(
-    mut root: Box<dyn PullOperator<B>>,
+    mut root: PullDriver<B>,
     f: Arc<F>,
     concurrency: usize,
     out_tx: tokio::sync::mpsc::Sender<Result<C, PipeError>>,
@@ -216,7 +203,8 @@ async fn ordered_window<B, C, F, Fut>(
         }
 
         if upstream_open && items.is_empty() && window.len() < concurrency {
-            let mut pull = root.next_chunk();
+            let pull = root.next_chunk();
+            tokio::pin!(pull);
             let pulled = loop {
                 let Some(front) = window.front_mut() else {
                     break (&mut pull).await;
@@ -259,8 +247,6 @@ async fn ordered_window<B, C, F, Fut>(
     }
 }
 
-/// Sends one worker's outcome downstream. Returns whether to keep going:
-/// a failed worker or a departed consumer ends the map.
 async fn emit<C>(
     out_tx: &tokio::sync::mpsc::Sender<Result<C, PipeError>>,
     done: Result<Result<C, PipeError>, tokio::task::JoinError>,

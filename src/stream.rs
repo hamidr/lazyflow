@@ -103,7 +103,7 @@ impl<B: Send + 'static> Pipe<B> {
     /// with a custom channel capacity for backpressure tuning.
     pub fn into_stream_buffered(self, buffer_size: usize) -> PipeStream<B> {
         let (tx, rx) = tokio::sync::mpsc::channel(buffer_size.max(1));
-        let mut root = self.into_pull();
+        let mut root = self.into_driver();
         let handle = tokio::spawn(async move {
             let report_tx = tx.clone();
             crate::panic::report_panic(&report_tx, async move {

@@ -1,8 +1,5 @@
 //! Heap-stack trampoline and iterative blueprint graph for pull execution.
 
-// TODO: remove once `Pipe<B>` and internal pull operators switch to `trampoline`.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::any::Any;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -665,6 +662,39 @@ impl<B: Send + 'static> Drop for PullDriver<B> {
 impl<B: Send + 'static> PullOperator<B> for PullDriver<B> {
     fn next_chunk(&mut self) -> ChunkFut<'_, B> {
         Box::pin(PullDriver::next_chunk(self))
+    }
+}
+
+pub(crate) struct ExternalPullStep<B: Send + 'static> {
+    op: Arc<tokio::sync::Mutex<Box<dyn PullOperator<B>>>>,
+}
+
+impl<B: Send + 'static> ExternalPullStep<B> {
+    pub(crate) fn new(op: Box<dyn PullOperator<B>>) -> Self {
+        Self {
+            op: Arc::new(tokio::sync::Mutex::new(op)),
+        }
+    }
+}
+
+impl<B: Send + 'static> StepOperator for ExternalPullStep<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                let op = Arc::clone(&self.op);
+                StepAction::Await(Box::pin(async move {
+                    let mut guard = op.lock_owned().await;
+                    match guard.next_chunk().await {
+                        Ok(Some(chunk)) => Ok(Some(pack_chunk(chunk))),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }))
+            }
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
     }
 }
 

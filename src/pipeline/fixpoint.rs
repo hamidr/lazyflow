@@ -12,7 +12,7 @@ use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
 use super::Pipe;
-use crate::pull::{ChunkFut, PullOperator, pull_next};
+use crate::trampoline::{StepAction, StepInput, StepOperator, pack_chunk, unpack_chunk};
 
 /// What one round of [`Pipe::fixpoint`] reads.
 pub struct Round<B> {
@@ -115,10 +115,9 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static> Pipe<B> {
         S: BuildHasher + Default + Send + 'static,
     {
         let step: Step<B> = Arc::new(step);
-        let seed = self.factory;
-        Self::from_factory(move || {
+        Self::from_unary(self.plan, move |seed| {
             Box::new(PullFixpoint {
-                current: Some(seed()),
+                current: Some(seed),
                 step: Arc::clone(&step),
                 max_rounds,
                 rounds_run: 0,
@@ -131,21 +130,17 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static> Pipe<B> {
 }
 
 struct PullFixpoint<B: Send + 'static, S> {
-    /// The seed, then the running round's pipe; `None` once done.
-    current: Option<Box<dyn PullOperator<B>>>,
+    current: Option<Box<dyn StepOperator>>,
     step: Step<B>,
     max_rounds: Option<usize>,
     rounds_run: usize,
     seen: HashSet<B, S>,
     newest: Option<Arc<Segment<B>>>,
-    /// Items the running round found first, the next round's delta.
     found: Vec<B>,
 }
 
 impl<B: Clone + Eq + Hash + Send + Sync + 'static, S: BuildHasher> PullFixpoint<B, S> {
-    /// Seal the finished round's items as the next delta and start the
-    /// next round, or end when there is nothing new or no rounds left.
-    fn next_round(&mut self) -> Option<Box<dyn PullOperator<B>>> {
+    fn next_round(&mut self) -> Option<Box<dyn StepOperator>> {
         if self.found.is_empty() || self.max_rounds.is_some_and(|m| self.rounds_run >= m) {
             return None;
         }
@@ -159,33 +154,46 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static, S: BuildHasher> PullFixpoint<
             number: self.rounds_run,
             newest,
         };
-        Some((self.step)(round).into_pull())
+        Some((self.step)(round).into_step())
     }
 }
 
-impl<B, S> PullOperator<B> for PullFixpoint<B, S>
+impl<B, S> StepOperator for PullFixpoint<B, S>
 where
     B: Clone + Eq + Hash + Send + Sync + 'static,
     S: BuildHasher + Send,
 {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            while let Some(current) = self.current.as_mut() {
-                match pull_next(&mut **current).await? {
-                    Some(chunk) => {
-                        let new: Vec<B> = chunk
-                            .into_iter()
-                            .filter(|item| self.seen.insert(item.clone()))
-                            .collect();
-                        if !new.is_empty() {
-                            self.found.extend(new.iter().cloned());
-                            return Ok(Some(new));
-                        }
-                    }
-                    None => self.current = self.next_round(),
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => match self.current.take() {
+                Some(cur) => StepAction::PushSub(cur),
+                None => StepAction::Emit(None),
+            },
+            StepInput::SubChunk(chunk, cur) => {
+                let new: Vec<B> = unpack_chunk::<B>(chunk)
+                    .into_iter()
+                    .filter(|item| self.seen.insert(item.clone()))
+                    .collect();
+                if new.is_empty() {
+                    StepAction::PushSub(cur)
+                } else {
+                    self.found.extend(new.iter().cloned());
+                    self.current = Some(cur);
+                    StepAction::Emit(Some(pack_chunk(new)))
                 }
             }
-            Ok(None)
-        })
+            StepInput::Chunk(None) => match self.next_round() {
+                Some(next) => StepAction::PushSub(next),
+                None => StepAction::Emit(None),
+            },
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::Chunk(Some(_)) => unreachable!(),
+        }
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.current.take() {
+            out.push(c);
+        }
     }
 }

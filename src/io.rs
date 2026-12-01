@@ -21,7 +21,10 @@
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::pull::{ChunkFut, PipeError, PullOperator, pull_next};
+use crate::pull::{ChunkFut, PipeError, PullOperator};
+use crate::trampoline::{
+    PullDriver, StepAction, StepInput, StepOperator, pack_chunk, unpack_chunk,
+};
 
 const DEFAULT_BUF_SIZE: usize = 8192;
 
@@ -54,7 +57,7 @@ impl<R: AsyncRead + Unpin + Send + 'static> PullOperator<Vec<u8>> for PullReader
 }
 
 pub(crate) async fn drain_to_writer<B, W>(
-    root: &mut dyn PullOperator<B>,
+    root: &mut PullDriver<B>,
     mut writer: W,
 ) -> Result<u64, PipeError>
 where
@@ -62,7 +65,7 @@ where
     W: AsyncWrite + Unpin + Send,
 {
     let mut total: u64 = 0;
-    while let Some(chunk) = pull_next(root).await? {
+    while let Some(chunk) = root.next_chunk().await? {
         for item in &chunk {
             let bytes = item.as_ref();
             writer.write_all(bytes).await?;
@@ -77,20 +80,20 @@ where
 const DEFAULT_MAX_LINE_LEN: usize = 1024 * 1024;
 
 pub(crate) struct PullLines {
-    pub(crate) child: Box<dyn PullOperator<Vec<u8>>>,
+    pub(crate) child: Option<Box<dyn StepOperator>>,
     remainder: Vec<u8>,
     max_line_len: usize,
     done: bool,
 }
 
 impl PullLines {
-    pub(crate) fn new(child: Box<dyn PullOperator<Vec<u8>>>) -> Self {
+    pub(crate) fn new(child: Box<dyn StepOperator>) -> Self {
         Self::with_max_len(child, DEFAULT_MAX_LINE_LEN)
     }
 
-    pub(crate) fn with_max_len(child: Box<dyn PullOperator<Vec<u8>>>, max_line_len: usize) -> Self {
+    pub(crate) fn with_max_len(child: Box<dyn StepOperator>, max_line_len: usize) -> Self {
         Self {
-            child,
+            child: Some(child),
             remainder: Vec::new(),
             max_line_len,
             done: false,
@@ -115,7 +118,6 @@ impl PullLines {
             lines.push(String::from_utf8_lossy(&line).into_owned());
         }
         self.remainder.extend_from_slice(rest);
-        // A trailing CR may turn out to start the line's CRLF.
         let pending_cr = self.remainder.last() == Some(&b'\r');
         self.check_len(self.remainder.len() - usize::from(pending_cr))
     }
@@ -128,38 +130,67 @@ impl PullLines {
         }
         Ok(())
     }
+
+    fn flush_remainder(&mut self) -> StepAction {
+        if self.remainder.is_empty() {
+            return StepAction::Emit(None);
+        }
+        if let Err(e) = self.check_len(self.remainder.len()) {
+            return StepAction::Fail(e);
+        }
+        let line = String::from_utf8_lossy(&self.remainder).into_owned();
+        self.remainder.clear();
+        StepAction::Emit(Some(pack_chunk(vec![line])))
+    }
 }
 
-impl PullOperator<String> for PullLines {
-    fn next_chunk(&mut self) -> ChunkFut<'_, String> {
-        Box::pin(async move {
-            loop {
+impl StepOperator for PullLines {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
                 if self.done {
-                    if self.remainder.is_empty() {
-                        return Ok(None);
-                    }
-                    self.check_len(self.remainder.len())?;
-                    let line = String::from_utf8_lossy(&self.remainder).into_owned();
-                    self.remainder.clear();
-                    return Ok(Some(vec![line]));
-                }
-
-                match pull_next(&mut *self.child).await? {
-                    Some(buffers) => {
-                        let mut lines = Vec::new();
-                        for buf in buffers {
-                            self.split_into(&buf, &mut lines)?;
-                        }
-                        if !lines.is_empty() {
-                            return Ok(Some(lines));
-                        }
-                    }
-                    None => {
-                        self.done = true;
-                    }
+                    self.flush_remainder()
+                } else {
+                    StepAction::PullChild(0)
                 }
             }
-        })
+            StepInput::Chunk(Some(chunk)) => {
+                let buffers = unpack_chunk::<Vec<u8>>(chunk);
+                let mut lines = Vec::new();
+                for buf in buffers {
+                    if let Err(e) = self.split_into(&buf, &mut lines) {
+                        return StepAction::Fail(e);
+                    }
+                }
+                if lines.is_empty() {
+                    StepAction::PullChild(0)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(lines)))
+                }
+            }
+            StepInput::Chunk(None) => {
+                self.done = true;
+                self.flush_remainder()
+            }
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
@@ -199,8 +230,7 @@ impl Pipe<Vec<u8>> {
     /// UTF-8 validation is required, read raw bytes via
     /// [`from_reader`](Self::from_reader) and validate manually.
     pub fn lines(self) -> Pipe<String> {
-        let parent = self.factory;
-        Pipe::from_factory(move || Box::new(PullLines::new(parent())))
+        Pipe::from_unary(self.plan, |child| Box::new(PullLines::new(child)))
     }
 
     /// Like [`lines`](Self::lines) but with a custom max line length.
@@ -208,8 +238,9 @@ impl Pipe<Vec<u8>> {
     /// Returns `PipeError::Custom` if any line's content, not counting
     /// `\n` or `\r\n`, exceeds `max_len` bytes.
     pub fn lines_with_max_len(self, max_len: usize) -> Pipe<String> {
-        let parent = self.factory;
-        Pipe::from_factory(move || Box::new(PullLines::with_max_len(parent(), max_len)))
+        Pipe::from_unary(self.plan, move |child| {
+            Box::new(PullLines::with_max_len(child, max_len))
+        })
     }
 }
 
@@ -221,8 +252,8 @@ impl<B: AsRef<[u8]> + Send + 'static> Pipe<B> {
         self,
         writer: impl AsyncWrite + Unpin + Send,
     ) -> Result<u64, PipeError> {
-        let mut root = self.into_pull();
-        drain_to_writer(&mut *root, writer).await
+        let mut root = self.into_driver();
+        drain_to_writer(&mut root, writer).await
     }
 }
 

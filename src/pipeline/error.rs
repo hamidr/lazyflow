@@ -36,7 +36,7 @@ impl<B: Send + 'static> Pipe<B> {
         let acquire = Arc::new(acquire);
         let use_resource = Arc::new(use_resource);
         let release = Arc::new(release);
-        Self::from_factory(move || {
+        Self::from_leaf(move || {
             let acquire = Arc::clone(&acquire);
             let use_resource = Arc::clone(&use_resource);
             let release = Arc::clone(&release);
@@ -55,13 +55,11 @@ impl<B: Send + 'static> Pipe<B> {
     /// Simpler than [`bracket`](Self::bracket) when you don't need
     /// acquire/release lifecycle -- just cleanup.
     pub fn on_finalize(self, f: impl Fn() + Send + Sync + 'static) -> Self {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
+        Self::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullOnFinalize {
-                child,
+                child: Some(child),
                 finalizer: Some(f),
             })
         })
@@ -72,15 +70,14 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(PipeError) -> Pipe<B> + Send + Sync + 'static,
     ) -> Self {
-        let parent = self.factory;
         let f = Arc::new(f);
-        Self::from_factory(move || {
-            let child = parent();
+        Self::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullHandleError {
-                child,
+                child: Some(child),
                 handler: Box::new(move |e| f(e)),
                 fallback: None,
+                in_fallback: false,
             })
         })
     }
@@ -94,12 +91,13 @@ impl<B: Send + 'static> Pipe<B> {
         max_retries: usize,
     ) -> Self {
         let factory = Arc::new(factory);
-        Self::from_factory(move || {
+        Self::from_leaf(move || {
             let factory = Arc::clone(&factory);
             Box::new(PullRetry {
                 factory: Box::new(move || factory()),
                 current: None,
                 remaining: max_retries + 1,
+                done: false,
             })
         })
     }

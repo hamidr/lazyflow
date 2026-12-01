@@ -14,7 +14,7 @@
 //! token.cancel();
 //! ```
 
-use crate::pull::{ChunkFut, PullOperator};
+use crate::trampoline::{StepAction, StepInput, StepOperator};
 
 /// A cooperative cancellation signal.
 ///
@@ -56,19 +56,41 @@ impl Default for CancelToken {
     }
 }
 
-pub(crate) struct PullCancel<B: Send + 'static> {
-    pub(crate) child: Box<dyn PullOperator<B>>,
+pub(crate) struct PullCancel {
+    pub(crate) child: Option<Box<dyn StepOperator>>,
     pub(crate) token: CancelToken,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullCancel<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            if self.token.is_cancelled() {
-                return Ok(None);
+impl StepOperator for PullCancel {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.token.is_cancelled() {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
             }
-            self.child.next_chunk().await
-        })
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 

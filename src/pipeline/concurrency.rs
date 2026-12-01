@@ -2,20 +2,20 @@
 
 use std::sync::Arc;
 
-use crate::pull::{PipeError, PullOperator, PullZip, pull_next};
+use crate::pull::{PipeError, PullZip};
+use crate::trampoline::{ExternalPullStep, PullDriver};
 
 use super::Pipe;
 
 type BroadcastTransform<B> = Box<dyn FnOnce(Pipe<B>) -> Pipe<B> + Send>;
 
 use super::pull_ops::{
-    BroadcastReceiver, GuardedPull, LazyBranches, PartitionReceiver, start_broadcast,
-    start_partition,
+    BroadcastReceiver, GuardedStep, LazyBranches, PartitionReceiver, PullConcurrently,
+    start_broadcast, start_partition,
 };
 
-/// Drain a PullOperator into a chunk-level channel, cancelling on consumer drop.
 pub(crate) async fn drain_to_channel<B: Send + 'static>(
-    root: &mut dyn PullOperator<B>,
+    root: &mut PullDriver<B>,
     tx: &tokio::sync::mpsc::Sender<Result<Vec<B>, PipeError>>,
 ) {
     loop {
@@ -45,17 +45,15 @@ impl<B: Send + 'static> Pipe<B> {
     /// Backpressure: the task awaits when the buffer is full.
     /// Task is cancelled when Pipe is dropped.
     pub fn prefetch(self, n: usize) -> Self {
-        let parent = self.factory;
-        Self::from_factory(move || {
+        Self::from_unary(self.plan, move |child| {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(n.max(1));
-            let mut root = parent();
+            let mut root = PullDriver::<B>::new(child);
             let handle = tokio::spawn(async move {
-                crate::panic::report_panic(&tx, drain_to_channel(&mut *root, &tx)).await;
+                crate::panic::report_panic(&tx, drain_to_channel(&mut root, &tx)).await;
             });
-            Box::new(crate::channel::ChunkResultReceiver::new(
-                rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::ChunkResultReceiver::new(rx, handle.abort_handle()),
+            )))
         })
     }
 
@@ -71,27 +69,26 @@ impl<B: Send + 'static> Pipe<B> {
             return pipes.into_iter().next().unwrap();
         }
 
-        let factories: Vec<_> = pipes.into_iter().map(|p| p.factory).collect();
-        Self::from_factory(move || {
+        let plans: Vec<_> = pipes.into_iter().map(|p| p.plan).collect();
+        Self::from_nary(plans, move |ops| {
             let (merged_tx, merged_rx) =
-                tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(factories.len().max(1));
-            let mut handles = Vec::with_capacity(factories.len());
+                tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(ops.len().max(1));
+            let mut handles = Vec::with_capacity(ops.len());
 
-            for factory in &factories {
+            for op in ops {
                 let tx = merged_tx.clone();
-                let mut root = factory();
+                let mut root = PullDriver::<B>::new(op);
                 let h = tokio::spawn(async move {
-                    crate::panic::report_panic(&tx, drain_to_channel(&mut *root, &tx)).await;
+                    crate::panic::report_panic(&tx, drain_to_channel(&mut root, &tx)).await;
                 });
                 handles.push(h.abort_handle());
             }
             drop(merged_tx);
 
-            Box::new(GuardedPull {
-                inner: Box::new(crate::channel::ChunkResultReceiver::new(
-                    merged_rx,
-                    handles.remove(0),
-                )),
+            Box::new(GuardedStep {
+                inner: Some(Box::new(ExternalPullStep::new(Box::new(
+                    crate::channel::ChunkResultReceiver::new(merged_rx, handles.remove(0)),
+                )))),
                 _guards: handles,
             })
         })
@@ -124,12 +121,12 @@ impl<B: Send + 'static> Pipe<B> {
             return vec![self];
         }
 
-        LazyBranches::split(n, buffer_size, start_broadcast(self.factory))
+        LazyBranches::split(n, buffer_size, start_broadcast::<B>(self.plan))
             .into_iter()
             .map(|branch| {
-                Pipe::from_factory(move || {
-                    let (rx, _abort) = branch.claim();
-                    Box::new(BroadcastReceiver { rx, _abort })
+                Pipe::from_leaf(move || {
+                    let (rx, abort) = branch.claim();
+                    Box::new(BroadcastReceiver::new(rx, abort))
                 })
             })
             .collect()
@@ -140,9 +137,9 @@ impl<B: Send + 'static> Pipe<B> {
     /// Buffers leftover elements across chunk boundaries so no data is
     /// lost when left and right chunks have different sizes.
     pub fn zip<C: Send + 'static>(self, other: Pipe<C>) -> Pipe<(B, C)> {
-        let left = self.factory;
-        let right = other.factory;
-        Pipe::from_factory(move || Box::new(PullZip::new(left(), right())))
+        Pipe::from_binary(self.plan, other.plan, |left, right| {
+            Box::new(PullZip::<B, C>::new(left, right))
+        })
     }
 
     /// Run `background` concurrently with `self`, taking output only
@@ -150,18 +147,14 @@ impl<B: Send + 'static> Pipe<B> {
     /// to the main pipe. The background is cancelled when `self`
     /// completes or is dropped.
     pub fn concurrently(self, background: Pipe<B>) -> Self {
-        let main_factory = self.factory;
-        let bg_factory = background.factory;
-        Self::from_factory(move || {
-            // Channel for background errors
+        Self::from_binary(self.plan, background.plan, |main_op, bg_op| {
             let (err_tx, err_rx) =
                 tokio::sync::watch::channel::<Option<crate::panic::SharedError>>(None);
 
-            let mut bg_root = bg_factory();
+            let mut bg_root = PullDriver::<B>::new(bg_op);
             let bg_handle = tokio::spawn(async move {
                 let run = crate::panic::catch_panic(async {
-                    // Output is discarded; only the end or the error matters.
-                    while pull_next(&mut *bg_root).await?.is_some() {}
+                    while bg_root.next_chunk().await?.is_some() {}
                     Ok(())
                 });
                 if let Err(e) = run.await.and_then(|r| r) {
@@ -169,9 +162,8 @@ impl<B: Send + 'static> Pipe<B> {
                 }
             });
 
-            let main_root = main_factory();
-            Box::new(super::pull_ops::PullConcurrently {
-                inner: main_root,
+            Box::new(PullConcurrently {
+                inner: Some(main_op),
                 bg_error: err_rx,
                 abort: Some(bg_handle.abort_handle()),
             })
@@ -240,12 +232,12 @@ impl<B: Send + 'static> Pipe<B> {
             return vec![self];
         }
 
-        LazyBranches::split(n, buffer_size, start_partition(self.factory, key))
+        LazyBranches::split(n, buffer_size, start_partition(self.plan, key))
             .into_iter()
             .map(|branch| {
-                Pipe::from_factory(move || {
-                    let (rx, _abort) = branch.claim();
-                    Box::new(PartitionReceiver { inner: rx, _abort })
+                Pipe::from_leaf(move || {
+                    let (rx, abort) = branch.claim();
+                    Box::new(PartitionReceiver::new(rx, abort))
                 })
             })
             .collect()
@@ -271,12 +263,11 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
     ///     .await?;
     /// ```
     pub fn par_join(self, max_open: usize) -> Pipe<B> {
-        let parent = self.factory;
         let max_open = max_open.max(1);
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             let (out_tx, out_rx) =
                 tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(max_open);
-            let mut outer = parent();
+            let mut outer = PullDriver::<Pipe<B>>::new(child);
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -298,8 +289,8 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                                     let tx = out_tx.clone();
                                     tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
-                                            let mut pull = pipe.into_pull();
-                                            drain_to_channel(&mut *pull, &tx).await;
+                                            let mut driver = pipe.into_driver();
+                                            drain_to_channel(&mut driver, &tx).await;
                                         })
                                         .await;
                                         drop(permit);
@@ -317,10 +308,9 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                 .await;
             });
 
-            Box::new(crate::channel::ChunkResultReceiver::new(
-                out_rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::ChunkResultReceiver::new(out_rx, handle.abort_handle()),
+            )))
         })
     }
 
@@ -333,10 +323,9 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
     ///
     /// Mirrors FS2's `parJoinUnbounded`.
     pub fn par_join_unbounded(self) -> Pipe<B> {
-        let parent = self.factory;
-        Pipe::from_factory(move || {
+        Pipe::from_unary(self.plan, move |child| {
             let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(16);
-            let mut outer = parent();
+            let mut outer = PullDriver::<Pipe<B>>::new(child);
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -352,8 +341,8 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                                     let tx = out_tx.clone();
                                     tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
-                                            let mut inner = pipe.into_pull();
-                                            drain_to_channel(&mut *inner, &tx).await;
+                                            let mut inner = pipe.into_driver();
+                                            drain_to_channel(&mut inner, &tx).await;
                                         })
                                         .await;
                                     });
@@ -370,10 +359,9 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                 .await;
             });
 
-            Box::new(crate::channel::ChunkResultReceiver::new(
-                out_rx,
-                handle.abort_handle(),
-            ))
+            Box::new(ExternalPullStep::new(Box::new(
+                crate::channel::ChunkResultReceiver::new(out_rx, handle.abort_handle()),
+            )))
         })
     }
 }

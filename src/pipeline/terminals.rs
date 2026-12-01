@@ -1,23 +1,25 @@
 //! Terminal operations and specialized impls: collect, fold, count, for_each,
-//! first, last, into_pull, unchunks, flatten, unzip.
+//! first, last, unchunks, flatten, unzip.
 
-use std::collections::VecDeque;
-
-use crate::pull::{PipeError, PullOperator, collect_all, fold_all, pull_next};
+use crate::pull::PipeError;
 
 use super::Pipe;
 use super::pull_ops::PullFlatten;
 
 impl<B: Send + 'static> Pipe<B> {
-    /// Materialize the pipeline into a pull operator chain.
-    pub(crate) fn into_pull(self) -> Box<dyn PullOperator<B>> {
-        (self.factory)()
-    }
-
     /// Collect all elements into a `Vec`.
     pub async fn collect(self) -> Result<Vec<B>, PipeError> {
-        let mut root = (self.factory)();
-        collect_all(&mut *root).await
+        let mut root = self.into_driver();
+        let mut all = Vec::new();
+        while let Some(chunk) = root.next_chunk().await? {
+            if all.is_empty() {
+                all = chunk;
+            } else {
+                all.reserve(chunk.len());
+                all.extend(chunk);
+            }
+        }
+        Ok(all)
     }
 
     /// Reduce all elements to a single value.
@@ -26,8 +28,14 @@ impl<B: Send + 'static> Pipe<B> {
         init: C,
         f: impl Fn(C, B) -> C + Send,
     ) -> Result<C, PipeError> {
-        let mut root = (self.factory)();
-        fold_all(&mut *root, init, f).await
+        let mut root = self.into_driver();
+        let mut acc = init;
+        while let Some(chunk) = root.next_chunk().await? {
+            for item in chunk {
+                acc = f(acc, item);
+            }
+        }
+        Ok(acc)
     }
 
     /// Drive the pipeline chunk by chunk, folding each whole chunk into
@@ -46,9 +54,9 @@ impl<B: Send + 'static> Pipe<B> {
         init: C,
         mut f: impl FnMut(C, Vec<B>) -> std::ops::ControlFlow<C, C> + Send,
     ) -> Result<C, PipeError> {
-        let mut root = (self.factory)();
+        let mut root = self.into_driver();
         let mut acc = init;
-        while let Some(chunk) = pull_next(&mut *root).await? {
+        while let Some(chunk) = root.next_chunk().await? {
             match f(acc, chunk) {
                 std::ops::ControlFlow::Continue(c) => acc = c,
                 std::ops::ControlFlow::Break(c) => return Ok(c),
@@ -60,7 +68,7 @@ impl<B: Send + 'static> Pipe<B> {
     /// Reduce all elements using the first element as the initial
     /// accumulator. Returns `None` for empty streams.
     pub async fn reduce(self, f: impl Fn(B, B) -> B + Send) -> Result<Option<B>, PipeError> {
-        let mut root = (self.factory)();
+        let mut root = self.into_driver();
         let first = match root.next_chunk().await? {
             Some(mut chunk) => {
                 let mut iter = chunk.drain(..);
@@ -70,7 +78,7 @@ impl<B: Send + 'static> Pipe<B> {
             None => return Ok(None),
         };
         let mut acc = first;
-        while let Some(chunk) = pull_next(&mut *root).await? {
+        while let Some(chunk) = root.next_chunk().await? {
             for item in chunk {
                 acc = f(acc, item);
             }
@@ -80,9 +88,9 @@ impl<B: Send + 'static> Pipe<B> {
 
     /// Count elements.
     pub async fn count(self) -> Result<usize, PipeError> {
-        let mut root = (self.factory)();
+        let mut root = self.into_driver();
         let mut n = 0usize;
-        while let Some(chunk) = pull_next(&mut *root).await? {
+        while let Some(chunk) = root.next_chunk().await? {
             n += chunk.len();
         }
         Ok(n)
@@ -90,8 +98,8 @@ impl<B: Send + 'static> Pipe<B> {
 
     /// Run a side-effect for each element, discarding the values.
     pub async fn for_each(self, f: impl Fn(B) + Send) -> Result<(), PipeError> {
-        let mut root = (self.factory)();
-        while let Some(chunk) = pull_next(&mut *root).await? {
+        let mut root = self.into_driver();
+        while let Some(chunk) = root.next_chunk().await? {
             for item in chunk {
                 f(item);
             }
@@ -104,8 +112,8 @@ impl<B: Send + 'static> Pipe<B> {
         self,
         f: impl Fn(B) -> Fut + Send,
     ) -> Result<(), PipeError> {
-        let mut root = (self.factory)();
-        while let Some(chunk) = pull_next(&mut *root).await? {
+        let mut root = self.into_driver();
+        while let Some(chunk) = root.next_chunk().await? {
             for item in chunk {
                 f(item).await?;
             }
@@ -115,7 +123,7 @@ impl<B: Send + 'static> Pipe<B> {
 
     /// Return the first element, or `None` if empty.
     pub async fn first(self) -> Result<Option<B>, PipeError> {
-        let mut root = (self.factory)();
+        let mut root = self.into_driver();
         match root.next_chunk().await? {
             Some(chunk) => Ok(chunk.into_iter().next()),
             None => Ok(None),
@@ -124,9 +132,9 @@ impl<B: Send + 'static> Pipe<B> {
 
     /// Return the last element, or `None` if empty.
     pub async fn last(self) -> Result<Option<B>, PipeError> {
-        let mut root = (self.factory)();
+        let mut root = self.into_driver();
         let mut last = None;
-        while let Some(chunk) = pull_next(&mut *root).await? {
+        while let Some(chunk) = root.next_chunk().await? {
             if let Some(item) = chunk.into_iter().last() {
                 last = Some(item);
             }
@@ -147,14 +155,7 @@ impl<B: Clone + Send + Sync + 'static> Pipe<Vec<B>> {
 impl<B: Send + 'static> Pipe<Pipe<B>> {
     /// Flatten nested pipes: each inner pipe is drained sequentially.
     pub fn flatten(self) -> Pipe<B> {
-        let parent = self.factory;
-        Pipe::from_factory(move || {
-            Box::new(PullFlatten {
-                outer: parent(),
-                inner: None,
-                pending: VecDeque::new(),
-            })
-        })
+        Pipe::from_unary(self.plan, |outer| Box::new(PullFlatten::<B>::new(outer)))
     }
 }
 
@@ -179,8 +180,6 @@ mod try_fold_chunks_tests {
 
     #[tokio::test]
     async fn breaks_at_chunk_boundary() {
-        // from_iter chunks at 256; a Break after the first chunk must
-        // stop pulling, so far fewer than all 1000 items are seen.
         let out = Pipe::from_iter(0..1000)
             .try_fold_chunks(Vec::new(), |mut acc: Vec<i32>, chunk| {
                 let first = acc.is_empty();

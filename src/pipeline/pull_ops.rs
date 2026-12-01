@@ -1,11 +1,16 @@
-//! Internal pull operator structs used by pipeline operators.
+//! Internal step operator structs used by pipeline operators.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, VecDeque};
 use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::pull::{ChunkFut, PipeError, PullOperator, collect_all, pull_next};
+use crate::pull::PipeError;
+use crate::trampoline::{
+    AnyChunk, PlanNode, PullDriver, StepAction, StepGuard, StepInput, StepOperator, drop_operator,
+    pack_chunk, unpack_chunk,
+};
 
 use super::Pipe;
 
@@ -21,8 +26,12 @@ pub(super) enum BracketState<B: Send + 'static, R: Send + Sync + 'static> {
         use_resource: Arc<dyn Fn(Arc<R>) -> Pipe<B> + Send + Sync>,
         release: Arc<dyn Fn(Arc<R>) + Send + Sync>,
     },
+    Acquiring {
+        use_resource: Arc<dyn Fn(Arc<R>) -> Pipe<B> + Send + Sync>,
+        release: Arc<dyn Fn(Arc<R>) + Send + Sync>,
+    },
     Active {
-        inner: Box<dyn PullOperator<B>>,
+        inner: Option<Box<dyn StepOperator>>,
         resource: Arc<R>,
         release: Arc<dyn Fn(Arc<R>) + Send + Sync>,
     },
@@ -33,79 +42,127 @@ pub(super) struct PullBracket<B: Send + 'static, R: Send + Sync + 'static> {
     pub(super) state: BracketState<B, R>,
 }
 
-impl<B: Send + 'static, R: Send + Sync + 'static> Drop for PullBracket<B, R> {
-    fn drop(&mut self) {
+impl<B: Send + 'static, R: Send + Sync + 'static> PullBracket<B, R> {
+    fn release_active(&mut self) {
         let old = std::mem::replace(&mut self.state, BracketState::Done);
         if let BracketState::Active {
-            release, resource, ..
+            mut inner,
+            resource,
+            release,
         } = old
         {
+            if let Some(op) = inner.take() {
+                drop_operator(op);
+            }
             release(resource);
         }
     }
 }
 
-impl<B: Send + 'static, R: Send + Sync + 'static> PullOperator<B> for PullBracket<B, R> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            if let BracketState::Pending { .. } = &self.state {
-                let old = std::mem::replace(&mut self.state, BracketState::Done);
-                if let BracketState::Pending {
-                    acquire,
-                    use_resource,
-                    release,
-                } = old
-                {
-                    let resource = Arc::new(acquire().await?);
-                    let pipe = use_resource(Arc::clone(&resource));
-                    let inner = pipe.into_pull();
-                    self.state = BracketState::Active {
-                        inner,
-                        resource,
-                        release,
-                    };
-                }
-            }
-
-            match &mut self.state {
-                BracketState::Active {
-                    inner,
-                    resource,
-                    release,
-                } => match inner.next_chunk().await {
-                    Ok(Some(chunk)) => Ok(Some(chunk)),
-                    Ok(None) => {
-                        let release = Arc::clone(release);
-                        let resource = Arc::clone(resource);
-                        self.state = BracketState::Done;
-                        release(resource);
-                        Ok(None)
-                    }
-                    Err(e) => {
-                        let release = Arc::clone(release);
-                        let resource = Arc::clone(resource);
-                        self.state = BracketState::Done;
-                        release(resource);
-                        Err(e)
-                    }
-                },
-                _ => Ok(None),
-            }
-        })
+impl<B: Send + 'static, R: Send + Sync + 'static> Drop for PullBracket<B, R> {
+    fn drop(&mut self) {
+        self.release_active();
     }
 }
 
-/// One source of an interleave: its unread elements and whether it ended.
+impl<B: Send + 'static, R: Send + Sync + 'static> StepOperator for PullBracket<B, R> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => match &self.state {
+                BracketState::Pending { .. } => {
+                    let old = std::mem::replace(&mut self.state, BracketState::Done);
+                    let BracketState::Pending {
+                        acquire,
+                        use_resource,
+                        release,
+                    } = old
+                    else {
+                        unreachable!();
+                    };
+                    self.state = BracketState::Acquiring {
+                        use_resource,
+                        release,
+                    };
+                    StepAction::Await(Box::pin(async move {
+                        let resource = Arc::new(acquire().await?);
+                        Ok(Some(Box::new(resource) as AnyChunk))
+                    }))
+                }
+                BracketState::Active { .. } => StepAction::PullChild(0),
+                BracketState::Acquiring { .. } | BracketState::Done => StepAction::Emit(None),
+            },
+            StepInput::Chunk(Some(chunk)) => match &self.state {
+                BracketState::Acquiring { .. } => {
+                    let old = std::mem::replace(&mut self.state, BracketState::Done);
+                    let BracketState::Acquiring {
+                        use_resource,
+                        release,
+                    } = old
+                    else {
+                        unreachable!();
+                    };
+                    let resource = *chunk
+                        .downcast::<Arc<R>>()
+                        .expect("bracket resource type mismatch");
+                    let inner = use_resource(Arc::clone(&resource)).into_step();
+                    self.state = BracketState::Active {
+                        inner: Some(inner),
+                        resource,
+                        release,
+                    };
+                    StepAction::PullChild(0)
+                }
+                BracketState::Active { .. } => StepAction::Emit(Some(chunk)),
+                BracketState::Pending { .. } | BracketState::Done => StepAction::Emit(None),
+            },
+            StepInput::Chunk(None) => {
+                self.release_active();
+                StepAction::Emit(None)
+            }
+            StepInput::Error(e) => {
+                self.release_active();
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        match &mut self.state {
+            BracketState::Active { inner, .. } => inner.take(),
+            _ => None,
+        }
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        if let BracketState::Active { inner, .. } = &mut self.state {
+            *inner = Some(child);
+        } else {
+            drop_operator(child);
+        }
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let BracketState::Active { inner, .. } = &mut self.state {
+            if let Some(op) = inner.take() {
+                out.push(op);
+            }
+        }
+    }
+}
+
 struct Side<B> {
-    pull: Box<dyn PullOperator<B>>,
+    pull: Option<Box<dyn StepOperator>>,
     buf: VecDeque<B>,
     done: bool,
 }
 
 impl<B: Send + 'static> Side<B> {
-    fn new(pull: Box<dyn PullOperator<B>>) -> Self {
+    fn new(pull: Box<dyn StepOperator>) -> Self {
         Self {
-            pull,
+            pull: Some(pull),
             buf: VecDeque::new(),
             done: false,
         }
@@ -118,215 +175,366 @@ impl<B: Send + 'static> Side<B> {
     fn exhausted(&self) -> bool {
         self.buf.is_empty() && self.done
     }
-
-    async fn refill(&mut self) -> Result<(), PipeError> {
-        match self.pull.next_chunk().await? {
-            Some(chunk) => self.buf.extend(chunk),
-            None => self.done = true,
-        }
-        Ok(())
-    }
 }
 
-/// Alternates element by element between two sources. A side whose turn
-/// it is gets refilled rather than skipped; only an ended side gives up
-/// its turn.
 pub(super) struct PullInterleave<B: Send + 'static> {
     sides: [Side<B>; 2],
     turn: usize,
+    refilling: usize,
 }
 
 impl<B: Send + 'static> PullInterleave<B> {
-    pub(super) fn new(left: Box<dyn PullOperator<B>>, right: Box<dyn PullOperator<B>>) -> Self {
+    pub(super) fn new(left: Box<dyn StepOperator>, right: Box<dyn StepOperator>) -> Self {
         Self {
             sides: [Side::new(left), Side::new(right)],
             turn: 0,
+            refilling: 0,
+        }
+    }
+
+    fn advance(&mut self) -> StepAction {
+        let mut out = Vec::new();
+        loop {
+            let (turn, other) = (self.turn, 1 - self.turn);
+            if self.sides[turn].needs_refill() {
+                if !out.is_empty() {
+                    return StepAction::Emit(Some(pack_chunk(out)));
+                }
+                self.refilling = turn;
+                return StepAction::PullChild(turn);
+            } else if let Some(item) = self.sides[turn].buf.pop_front() {
+                out.push(item);
+                self.turn = other;
+            } else if self.sides[other].exhausted() {
+                return if out.is_empty() {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(out)))
+                };
+            } else {
+                self.turn = other;
+            }
         }
     }
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullInterleave<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            let mut out = Vec::new();
-            loop {
-                let (turn, other) = (self.turn, 1 - self.turn);
-                if self.sides[turn].needs_refill() {
-                    // A refill may wait or fail; hand over what is ready first.
-                    if !out.is_empty() {
-                        return Ok(Some(out));
-                    }
-                    self.sides[turn].refill().await?;
-                } else if let Some(item) = self.sides[turn].buf.pop_front() {
-                    out.push(item);
-                    self.turn = other;
-                } else if self.sides[other].exhausted() {
-                    return Ok(Some(out).filter(|out| !out.is_empty()));
-                } else {
-                    self.turn = other;
-                }
+impl<B: Send + 'static> StepOperator for PullInterleave<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => self.advance(),
+            StepInput::Chunk(Some(chunk)) => {
+                self.sides[self.refilling]
+                    .buf
+                    .extend(unpack_chunk::<B>(chunk));
+                self.advance()
             }
-        })
+            StepInput::Chunk(None) => {
+                self.sides[self.refilling].done = true;
+                self.advance()
+            }
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        self.sides[slot].pull.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        self.sides[slot].pull = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        for side in &mut self.sides {
+            if let Some(op) = side.pull.take() {
+                out.push(op);
+            }
+        }
     }
 }
 
 pub(super) struct PullIntersperse<B: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) separator: Arc<B>,
     pub(super) buffer: Vec<B>,
     pub(super) first: bool,
     pub(super) done: bool,
 }
 
-impl<B: Clone + Send + Sync + 'static> PullOperator<B> for PullIntersperse<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            if self.done {
-                return Ok(None);
+impl<B: Clone + Send + Sync + 'static> StepOperator for PullIntersperse<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
             }
-            match self.child.next_chunk().await? {
-                Some(chunk) => {
-                    self.buffer.clear();
-                    let capacity = if self.first {
-                        chunk.len().saturating_mul(2).saturating_sub(1)
-                    } else {
-                        chunk.len().saturating_mul(2)
-                    };
-                    self.buffer.reserve(capacity);
-                    for item in chunk {
-                        if !self.first {
-                            self.buffer.push((*self.separator).clone());
-                        }
-                        self.buffer.push(item);
-                        self.first = false;
+            StepInput::Chunk(Some(chunk)) => {
+                let items = unpack_chunk::<B>(chunk);
+                self.buffer.clear();
+                let capacity = if self.first {
+                    items.len().saturating_mul(2).saturating_sub(1)
+                } else {
+                    items.len().saturating_mul(2)
+                };
+                self.buffer.reserve(capacity);
+                for item in items {
+                    if !self.first {
+                        self.buffer.push((*self.separator).clone());
                     }
-                    Ok(Some(std::mem::take(&mut self.buffer)))
+                    self.buffer.push(item);
+                    self.first = false;
                 }
-                None => {
-                    self.done = true;
-                    Ok(None)
-                }
+                StepAction::Emit(Some(pack_chunk(std::mem::take(&mut self.buffer))))
             }
-        })
+            StepInput::Chunk(None) => {
+                self.done = true;
+                StepAction::Emit(None)
+            }
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
     }
-}
 
-/// Passes on one element per pull, at most one per `duration`. The rest
-/// of a source chunk waits here, so the wait falls between elements as
-/// the consumer sees them rather than inside one delayed batch.
-pub(super) struct PullThrottle<B: Send + 'static> {
-    child: Box<dyn PullOperator<B>>,
-    duration: std::time::Duration,
-    pending: VecDeque<B>,
-    last: Option<tokio::time::Instant>,
-}
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
 
-impl<B: Send + 'static> PullThrottle<B> {
-    pub(super) fn new(child: Box<dyn PullOperator<B>>, duration: std::time::Duration) -> Self {
-        Self {
-            child,
-            duration,
-            pending: VecDeque::new(),
-            last: None,
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
         }
     }
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullThrottle<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            while self.pending.is_empty() {
-                match pull_next(&mut *self.child).await? {
-                    Some(chunk) => self.pending.extend(chunk),
-                    None => return Ok(None),
-                }
-            }
-            if let Some(last) = self.last {
-                tokio::time::sleep_until(last + self.duration).await;
-            }
-            // Spacing counts from the actual emission, so a consumer that
-            // pulls late gets no catch-up burst.
-            self.last = Some(tokio::time::Instant::now());
-            Ok(self.pending.pop_front().map(|item| vec![item]))
-        })
+pub(super) struct PullThrottle<B: Send + 'static> {
+    child: Option<Box<dyn StepOperator>>,
+    duration: std::time::Duration,
+    pending: VecDeque<B>,
+    last: Option<tokio::time::Instant>,
+    sleeping: bool,
+}
+
+impl<B: Send + 'static> PullThrottle<B> {
+    pub(super) fn new(child: Box<dyn StepOperator>, duration: std::time::Duration) -> Self {
+        Self {
+            child: Some(child),
+            duration,
+            pending: VecDeque::new(),
+            last: None,
+            sleeping: false,
+        }
+    }
+
+    fn emit_or_sleep(&mut self) -> StepAction {
+        if self.pending.is_empty() {
+            return StepAction::PullChild(0);
+        }
+        if let Some(last) = self.last {
+            let deadline = last + self.duration;
+            self.sleeping = true;
+            return StepAction::Await(Box::pin(async move {
+                tokio::time::sleep_until(deadline).await;
+                Ok(None)
+            }));
+        }
+        self.last = Some(tokio::time::Instant::now());
+        StepAction::Emit(self.pending.pop_front().map(|item| pack_chunk(vec![item])))
     }
 }
 
-pub(super) struct PullFlatten<B: Send + 'static> {
-    pub(super) outer: Box<dyn PullOperator<Pipe<B>>>,
-    pub(super) inner: Option<Box<dyn PullOperator<B>>>,
-    pub(super) pending: VecDeque<Pipe<B>>,
+impl<B: Send + 'static> StepOperator for PullThrottle<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => self.emit_or_sleep(),
+            StepInput::Chunk(opt) if self.sleeping => {
+                let _ = opt;
+                self.sleeping = false;
+                self.last = Some(tokio::time::Instant::now());
+                StepAction::Emit(self.pending.pop_front().map(|item| pack_chunk(vec![item])))
+            }
+            StepInput::Chunk(Some(chunk)) => {
+                self.pending.extend(unpack_chunk::<B>(chunk));
+                self.emit_or_sleep()
+            }
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => {
+                self.sleeping = false;
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullFlatten<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            loop {
-                // Drain current inner pipe
-                if let Some(ref mut inner) = self.inner {
-                    match pull_next(&mut **inner).await? {
-                        Some(chunk) => return Ok(Some(chunk)),
-                        None => {
-                            self.inner = None;
-                        }
-                    }
-                }
-                // Try next pending pipe
-                if let Some(pipe) = self.pending.pop_front() {
-                    self.inner = Some(pipe.into_pull());
-                    continue;
-                }
-                // Get next batch of pipes from outer
-                match pull_next(&mut *self.outer).await? {
-                    Some(pipes) => {
-                        self.pending.extend(pipes);
-                    }
-                    None => return Ok(None),
-                }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlattenWait {
+    Idle,
+    Outer,
+    Inner,
+}
+
+pub(super) struct PullFlatten<B: Send + 'static> {
+    outer: Option<Box<dyn StepOperator>>,
+    inner: Option<Box<dyn StepOperator>>,
+    pending: VecDeque<Pipe<B>>,
+    waiting: FlattenWait,
+}
+
+impl<B: Send + 'static> PullFlatten<B> {
+    pub(super) fn new(outer: Box<dyn StepOperator>) -> Self {
+        Self {
+            outer: Some(outer),
+            inner: None,
+            pending: VecDeque::new(),
+            waiting: FlattenWait::Idle,
+        }
+    }
+
+    fn pull_next_source(&mut self) -> StepAction {
+        if let Some(inner) = self.inner.take() {
+            self.waiting = FlattenWait::Inner;
+            return StepAction::PushSub(inner);
+        }
+        if let Some(pipe) = self.pending.pop_front() {
+            self.waiting = FlattenWait::Inner;
+            return StepAction::PushSub(pipe.into_step());
+        }
+        self.waiting = FlattenWait::Outer;
+        StepAction::PullChild(0)
+    }
+}
+
+impl<B: Send + 'static> StepOperator for PullFlatten<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => self.pull_next_source(),
+            StepInput::SubChunk(chunk, inner) => {
+                self.inner = Some(inner);
+                self.waiting = FlattenWait::Idle;
+                StepAction::Emit(Some(chunk))
             }
-        })
+            StepInput::Chunk(Some(chunk)) => {
+                debug_assert!(self.waiting == FlattenWait::Outer);
+                self.pending.extend(unpack_chunk::<Pipe<B>>(chunk));
+                self.pull_next_source()
+            }
+            StepInput::Chunk(None) => match self.waiting {
+                FlattenWait::Inner => self.pull_next_source(),
+                FlattenWait::Outer | FlattenWait::Idle => {
+                    self.waiting = FlattenWait::Idle;
+                    StepAction::Emit(None)
+                }
+            },
+            StepInput::Error(e) => {
+                self.waiting = FlattenWait::Idle;
+                StepAction::Fail(e)
+            }
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.outer.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.outer = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(o) = self.outer.take() {
+            out.push(o);
+        }
+        if let Some(i) = self.inner.take() {
+            out.push(i);
+        }
     }
 }
 
 pub(super) struct PullSlidingWindow<B: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) size: usize,
     pub(super) buffer: VecDeque<B>,
     pub(super) done: bool,
 }
 
-impl<B: Clone + Send + 'static> PullOperator<Vec<B>> for PullSlidingWindow<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, Vec<B>> {
-        Box::pin(async move {
-            let mut windows = Vec::new();
+impl<B: Clone + Send + 'static> PullSlidingWindow<B> {
+    fn advance(&mut self) -> StepAction {
+        let mut windows = Vec::new();
+        while self.buffer.len() >= self.size {
+            let window: Vec<B> = self.buffer.iter().take(self.size).cloned().collect();
+            windows.push(window);
+            self.buffer.pop_front();
+        }
+        if !windows.is_empty() {
+            return StepAction::Emit(Some(pack_chunk(windows)));
+        }
+        if self.done {
+            StepAction::Emit(None)
+        } else {
+            StepAction::PullChild(0)
+        }
+    }
+}
 
-            loop {
-                // Try to emit windows from current buffer
-                while self.buffer.len() >= self.size {
-                    let window: Vec<B> = self.buffer.iter().take(self.size).cloned().collect();
-                    windows.push(window);
-                    self.buffer.pop_front();
-                }
-
-                if !windows.is_empty() {
-                    return Ok(Some(windows));
-                }
-
-                if self.done {
-                    return Ok(None);
-                }
-
-                // Pull more data
-                match pull_next(&mut *self.child).await? {
-                    Some(chunk) => {
-                        self.buffer.extend(chunk);
-                    }
-                    None => {
-                        self.done = true;
-                    }
-                }
+impl<B: Clone + Send + 'static> StepOperator for PullSlidingWindow<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => self.advance(),
+            StepInput::Chunk(Some(chunk)) => {
+                self.buffer.extend(unpack_chunk::<B>(chunk));
+                self.advance()
             }
-        })
+            StepInput::Chunk(None) => {
+                self.done = true;
+                self.advance()
+            }
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
@@ -335,94 +543,164 @@ pub(super) struct PullRepeatWith<B> {
     pub(super) chunk_size: usize,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullRepeatWith<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            let chunk: Vec<B> = (0..self.chunk_size).map(|_| (self.f)()).collect();
-            Ok(Some(chunk))
-        })
+impl<B: Send + 'static> StepOperator for PullRepeatWith<B> {
+    fn step(&mut self, _input: StepInput) -> StepAction {
+        let chunk: Vec<B> = (0..self.chunk_size).map(|_| (self.f)()).collect();
+        StepAction::Emit(Some(pack_chunk(chunk)))
     }
 }
 
 pub(super) struct PullInterval {
-    pub(super) interval: tokio::time::Interval,
-    pub(super) chunk_size: usize,
+    interval: Arc<tokio::sync::Mutex<tokio::time::Interval>>,
+    chunk_size: usize,
 }
 
-impl PullOperator<tokio::time::Instant> for PullInterval {
-    fn next_chunk(&mut self) -> ChunkFut<'_, tokio::time::Instant> {
-        Box::pin(async move {
-            let mut chunk = Vec::with_capacity(self.chunk_size);
-            for _ in 0..self.chunk_size {
-                chunk.push(self.interval.tick().await);
-            }
-            Ok(Some(chunk))
-        })
+impl PullInterval {
+    pub(super) fn new(interval: tokio::time::Interval, chunk_size: usize) -> Self {
+        Self {
+            interval: Arc::new(tokio::sync::Mutex::new(interval)),
+            chunk_size,
+        }
     }
 }
 
-pub(super) struct PullTimeout<B: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+impl StepOperator for PullInterval {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                let interval = Arc::clone(&self.interval);
+                let chunk_size = self.chunk_size;
+                StepAction::Await(Box::pin(async move {
+                    let mut guard = interval.lock_owned().await;
+                    let mut chunk = Vec::with_capacity(chunk_size);
+                    for _ in 0..chunk_size {
+                        chunk.push(guard.tick().await);
+                    }
+                    Ok(Some(pack_chunk(chunk)))
+                }))
+            }
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+}
+
+pub(super) struct PullTimeout {
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) duration: std::time::Duration,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullTimeout<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            match tokio::time::timeout(self.duration, self.child.next_chunk()).await {
-                Ok(result) => result,
-                Err(_) => Err(PipeError::Timeout),
+impl StepOperator for PullTimeout {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.child.is_none() {
+                    return StepAction::Emit(None);
+                }
+                StepAction::PullChildGuarded {
+                    slot: 0,
+                    guard: StepGuard::Timeout(tokio::time::Instant::now() + self.duration),
+                }
             }
-        })
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
-pub(super) struct PullChain<B: Send + 'static> {
-    pub(super) first: Option<Box<dyn PullOperator<B>>>,
-    pub(super) second: Option<Box<dyn PullOperator<B>>>,
+pub(super) struct PullChain {
+    pub(super) first: Option<Box<dyn StepOperator>>,
+    pub(super) second: Option<Box<dyn StepOperator>>,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullChain<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            if let Some(ref mut first) = self.first {
-                match first.next_chunk().await? {
-                    Some(chunk) => return Ok(Some(chunk)),
-                    None => {
-                        self.first = None;
-                    }
+impl StepOperator for PullChain {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.first.is_some() {
+                    StepAction::PullChild(0)
+                } else if self.second.is_some() {
+                    StepAction::PullChild(1)
+                } else {
+                    StepAction::Emit(None)
                 }
             }
-            if let Some(ref mut second) = self.second {
-                match second.next_chunk().await? {
-                    Some(chunk) => return Ok(Some(chunk)),
-                    None => {
-                        self.second = None;
+            StepInput::Chunk(Some(chunk)) => StepAction::Emit(Some(chunk)),
+            StepInput::Chunk(None) => {
+                if let Some(first) = self.first.take() {
+                    drop_operator(first);
+                    if self.second.is_some() {
+                        StepAction::PullChild(1)
+                    } else {
+                        StepAction::Emit(None)
                     }
+                } else {
+                    if let Some(second) = self.second.take() {
+                        drop_operator(second);
+                    }
+                    StepAction::Emit(None)
                 }
             }
-            Ok(None)
-        })
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        match slot {
+            0 => self.first.take(),
+            1 => self.second.take(),
+            _ => unreachable!("invalid chain slot"),
+        }
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        match slot {
+            0 => self.first = Some(child),
+            1 => self.second = Some(child),
+            _ => unreachable!("invalid chain slot"),
+        }
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(f) = self.first.take() {
+            out.push(f);
+        }
+        if let Some(s) = self.second.take() {
+            out.push(s);
+        }
     }
 }
 
-/// What a fan-out branch reads: a chunk, or the source's error.
 type BranchItem<B> = Result<B, crate::panic::SharedError>;
 
 type BranchSenders<T> = Vec<Option<tokio::sync::mpsc::Sender<BranchItem<T>>>>;
 
 type BranchReceiver<T> = tokio::sync::mpsc::Receiver<BranchItem<T>>;
 
-/// A branch's receiver and the source guard every branch shares.
 type Branch<T> = (BranchReceiver<T>, Arc<SharedAbort>);
 
-/// Spawns a fan-out's source feeding the given branch senders.
 pub(super) type StartFanOut<T> =
     Box<dyn FnOnce(BranchSenders<T>) -> tokio::task::AbortHandle + Send>;
 
-/// The branches of a fan-out whose source starts when the first branch is
-/// claimed. Every branch's channel exists from creation, so the source
-/// sees each branch whether or not it has been claimed yet.
 pub(super) struct LazyBranches<T> {
     receivers: std::sync::Mutex<Vec<Option<BranchReceiver<T>>>>,
     unstarted: std::sync::Mutex<Option<(StartFanOut<T>, BranchSenders<T>)>>,
@@ -430,7 +708,6 @@ pub(super) struct LazyBranches<T> {
 }
 
 impl<T: Send + 'static> LazyBranches<T> {
-    /// One claim per branch, to be held by that branch's pipe.
     pub(super) fn split(
         n: usize,
         buffer_size: usize,
@@ -459,13 +736,9 @@ impl<T: Send + 'static> LazyBranches<T> {
         }
     }
 
-    /// Starts the source if it has not started, then hands over branch
-    /// `idx`'s receiver.
     fn claim(&self, idx: usize) -> Branch<T> {
         let source = self.source.get_or_init(|| {
             let (start, senders) = self.unstarted.lock().unwrap().take().unwrap();
-            // One guard shared by every branch: the source is cancelled
-            // when the last branch is dropped, not the first.
             SharedAbort::new(start(senders))
         });
         let rx = self.receivers.lock().unwrap()[idx]
@@ -474,8 +747,6 @@ impl<T: Send + 'static> LazyBranches<T> {
         (rx, Arc::clone(source))
     }
 
-    /// Closes branch `idx` if it was never claimed, so the source stops
-    /// sending to a branch no one can read.
     fn release(&self, idx: usize) {
         if let Ok(mut receivers) = self.receivers.lock() {
             receivers[idx].take();
@@ -483,9 +754,6 @@ impl<T: Send + 'static> LazyBranches<T> {
     }
 }
 
-/// A fan-out branch, owned by that branch's pipe. Dropping the pipe
-/// without materializing it lets go of the branch: an idle branch still
-/// exerts backpressure, a dropped one must not.
 pub(super) struct BranchClaim<T: Send + 'static> {
     branches: Arc<LazyBranches<T>>,
     idx: usize,
@@ -503,9 +771,6 @@ impl<T: Send + 'static> Drop for BranchClaim<T> {
     }
 }
 
-/// Send `item` to every branch still reading, forgetting each branch
-/// whose receiver is gone. A branch that stops reading must not starve
-/// the others. Returns how many branches are still open.
 async fn send_to_open<T: Clone>(
     senders: &mut [Option<tokio::sync::mpsc::Sender<T>>],
     item: &T,
@@ -523,12 +788,11 @@ async fn send_to_open<T: Clone>(
     open
 }
 
-/// Feeds every chunk of the source to all branches.
 pub(super) fn start_broadcast<B: Clone + Send + Sync + 'static>(
-    source_factory: Arc<dyn Fn() -> Box<dyn PullOperator<B>> + Send + Sync>,
+    source_plan: Arc<PlanNode>,
 ) -> StartFanOut<Arc<Vec<B>>> {
     Box::new(move |mut senders| {
-        let mut root = source_factory();
+        let mut root = PullDriver::<B>::from_plan(&source_plan);
         let handle = tokio::spawn(async move {
             let run = crate::panic::catch_panic(async {
                 while let Some(chunk) = root.next_chunk().await? {
@@ -547,24 +811,21 @@ pub(super) fn start_broadcast<B: Clone + Send + Sync + 'static>(
     })
 }
 
-/// Feeds each element of the source to the branch `key(element) % n`.
 pub(super) fn start_partition<B: Send + 'static>(
-    source_factory: Arc<dyn Fn() -> Box<dyn PullOperator<B>> + Send + Sync>,
+    source_plan: Arc<PlanNode>,
     key: impl Fn(&B) -> u64 + Send + Sync + 'static,
 ) -> StartFanOut<Vec<B>> {
     Box::new(move |mut senders| {
         let n = senders.len();
-        let mut root = source_factory();
+        let mut root = PullDriver::<B>::from_plan(&source_plan);
         let handle = tokio::spawn(async move {
             let run = crate::panic::catch_panic(async {
                 let mut buckets: Vec<Vec<B>> = (0..n).map(|_| Vec::new()).collect();
-                while let Some(chunk) = pull_next(&mut *root).await? {
+                while let Some(chunk) = root.next_chunk().await? {
                     for item in chunk {
                         let idx = key(&item) as usize % n;
                         buckets[idx].push(item);
                     }
-                    // A branch whose receiver is gone is forgotten and its
-                    // items dropped; the other branches keep going.
                     for (slot, bucket) in senders.iter_mut().zip(buckets.iter_mut()) {
                         let batch = std::mem::take(bucket);
                         if let (Some(tx), false) = (slot.as_ref(), batch.is_empty()) {
@@ -590,9 +851,8 @@ pub(super) fn start_partition<B: Send + 'static>(
     })
 }
 
-/// Groups consecutive elements with the same key.
 pub(super) struct PullGroupAdjacentBy<B: Send + 'static, K> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) key_fn: Box<dyn Fn(&B) -> K + Send + Sync>,
     pub(super) current_key: Option<K>,
     pub(super) current_group: Vec<B>,
@@ -600,84 +860,122 @@ pub(super) struct PullGroupAdjacentBy<B: Send + 'static, K> {
     pub(super) done: bool,
 }
 
-impl<B, K> PullOperator<(K, Vec<B>)> for PullGroupAdjacentBy<B, K>
+impl<B, K> PullGroupAdjacentBy<B, K>
 where
     B: Send + 'static,
     K: PartialEq + Send + 'static,
 {
-    fn next_chunk(&mut self) -> ChunkFut<'_, (K, Vec<B>)> {
-        Box::pin(async {
-            loop {
-                // Process pending items first
-                if let Some(item) = self.pending.pop_front() {
-                    let k = (self.key_fn)(&item);
-                    match &self.current_key {
-                        Some(ck) if *ck == k => {
-                            self.current_group.push(item);
-                        }
-                        Some(_) => {
-                            let group = std::mem::take(&mut self.current_group);
-                            let prev_key = self.current_key.take().unwrap();
-                            self.current_key = Some(k);
-                            self.current_group.push(item);
-                            return Ok(Some(vec![(prev_key, group)]));
-                        }
-                        None => {
-                            self.current_key = Some(k);
-                            self.current_group.push(item);
-                        }
-                    }
-                    continue;
+    fn advance(&mut self) -> StepAction {
+        while let Some(item) = self.pending.pop_front() {
+            let k = (self.key_fn)(&item);
+            match &self.current_key {
+                Some(ck) if *ck == k => {
+                    self.current_group.push(item);
                 }
-
-                if self.done {
-                    if self.current_group.is_empty() {
-                        return Ok(None);
-                    }
+                Some(_) => {
                     let group = std::mem::take(&mut self.current_group);
-                    let key = self.current_key.take().unwrap();
-                    return Ok(Some(vec![(key, group)]));
+                    let prev_key = self.current_key.take().unwrap();
+                    self.current_key = Some(k);
+                    self.current_group.push(item);
+                    return StepAction::Emit(Some(pack_chunk(vec![(prev_key, group)])));
                 }
-
-                match pull_next(&mut *self.child).await? {
-                    Some(chunk) => {
-                        self.pending.extend(chunk);
-                    }
-                    None => {
-                        self.done = true;
-                    }
+                None => {
+                    self.current_key = Some(k);
+                    self.current_group.push(item);
                 }
             }
-        })
+        }
+        if self.done {
+            if self.current_group.is_empty() {
+                return StepAction::Emit(None);
+            }
+            let group = std::mem::take(&mut self.current_group);
+            let key = self.current_key.take().unwrap();
+            return StepAction::Emit(Some(pack_chunk(vec![(key, group)])));
+        }
+        StepAction::PullChild(0)
     }
 }
 
-/// Partition receiver that holds a ref-counted abort guard.
-/// Source task is only cancelled when ALL partition branches are dropped.
+impl<B, K> StepOperator for PullGroupAdjacentBy<B, K>
+where
+    B: Send + 'static,
+    K: PartialEq + Send + 'static,
+{
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => self.advance(),
+            StepInput::Chunk(Some(chunk)) => {
+                self.pending.extend(unpack_chunk::<B>(chunk));
+                self.advance()
+            }
+            StepInput::Chunk(None) => {
+                self.done = true;
+                self.advance()
+            }
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
 pub(super) struct PartitionReceiver<B: Send + 'static> {
-    pub(super) inner: BranchReceiver<Vec<B>>,
-    pub(super) _abort: Arc<SharedAbort>,
+    inner: Arc<tokio::sync::Mutex<BranchReceiver<Vec<B>>>>,
+    _abort: Arc<SharedAbort>,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PartitionReceiver<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            match self.inner.recv().await {
-                Some(Ok(chunk)) => Ok(Some(chunk)),
-                Some(Err(e)) => Err(e.into_pipe_error()),
-                None => Ok(None),
-            }
-        })
+impl<B: Send + 'static> PartitionReceiver<B> {
+    pub(super) fn new(inner: BranchReceiver<Vec<B>>, abort: Arc<SharedAbort>) -> Self {
+        Self {
+            inner: Arc::new(tokio::sync::Mutex::new(inner)),
+            _abort: abort,
+        }
     }
 }
 
-/// Runs a finalizer when the inner pipe completes, errors, or is dropped.
-pub(super) struct PullOnFinalize<B: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+impl<B: Send + 'static> StepOperator for PartitionReceiver<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                let inner = Arc::clone(&self.inner);
+                StepAction::Await(Box::pin(async move {
+                    let mut rx = inner.lock_owned().await;
+                    match rx.recv().await {
+                        Some(Ok(chunk)) => Ok(Some(pack_chunk(chunk))),
+                        Some(Err(e)) => Err(e.into_pipe_error()),
+                        None => Ok(None),
+                    }
+                }))
+            }
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+}
+
+pub(super) struct PullOnFinalize {
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) finalizer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-impl<B: Send + 'static> Drop for PullOnFinalize<B> {
+impl Drop for PullOnFinalize {
     fn drop(&mut self) {
         if let Some(f) = self.finalizer.take() {
             f();
@@ -685,29 +983,56 @@ impl<B: Send + 'static> Drop for PullOnFinalize<B> {
     }
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullOnFinalize<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async {
-            match self.child.next_chunk().await {
-                Ok(Some(chunk)) => Ok(Some(chunk)),
-                done => {
-                    if let Some(f) = self.finalizer.take() {
-                        f();
-                    }
-                    done
+impl StepOperator for PullOnFinalize {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) => StepAction::Emit(Some(chunk)),
+            StepInput::Chunk(None) => {
+                if let Some(c) = self.child.take() {
+                    drop_operator(c);
                 }
+                if let Some(f) = self.finalizer.take() {
+                    f();
+                }
+                StepAction::Emit(None)
             }
-        })
+            StepInput::Error(e) => {
+                if let Some(c) = self.child.take() {
+                    drop_operator(c);
+                }
+                if let Some(f) = self.finalizer.take() {
+                    f();
+                }
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
-/// Wraps a PullOperator with abort handles that cancel background tasks on drop.
-pub(super) struct GuardedPull<B: Send + 'static> {
-    pub(super) inner: Box<dyn PullOperator<B>>,
+pub(super) struct GuardedStep {
+    pub(super) inner: Option<Box<dyn StepOperator>>,
     pub(super) _guards: Vec<tokio::task::AbortHandle>,
 }
 
-impl<B: Send + 'static> Drop for GuardedPull<B> {
+impl Drop for GuardedStep {
     fn drop(&mut self) {
         for handle in &self._guards {
             handle.abort();
@@ -715,13 +1040,33 @@ impl<B: Send + 'static> Drop for GuardedPull<B> {
     }
 }
 
-impl<B: Send + 'static> PullOperator<B> for GuardedPull<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        self.inner.next_chunk()
+impl StepOperator for GuardedStep {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.inner.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.inner = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.inner.take() {
+            out.push(c);
+        }
     }
 }
 
-/// Aborts the background task only when the last clone is dropped.
 pub(super) struct SharedAbort {
     handle: tokio::task::AbortHandle,
 }
@@ -738,296 +1083,524 @@ impl SharedAbort {
     }
 }
 
-/// Receives `Arc<Vec<B>>` chunks from broadcast and clones elements on pull.
-///
-/// Holds a ref-counted abort guard so the source task is only cancelled
-/// when ALL branches are dropped.
 pub(super) struct BroadcastReceiver<B> {
-    pub(super) rx: BranchReceiver<Arc<Vec<B>>>,
-    pub(super) _abort: Arc<SharedAbort>,
+    rx: Arc<tokio::sync::Mutex<BranchReceiver<Arc<Vec<B>>>>>,
+    _abort: Arc<SharedAbort>,
 }
 
-impl<B: Clone + Send + Sync + 'static> PullOperator<B> for BroadcastReceiver<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            match self.rx.recv().await {
-                Some(Ok(arc)) => Ok(Some(match Arc::try_unwrap(arc) {
-                    Ok(vec) => vec,
-                    Err(arc) => (*arc).clone(),
-                })),
-                Some(Err(e)) => Err(e.into_pipe_error()),
-                None => Ok(None),
+impl<B: Send + 'static> BroadcastReceiver<B> {
+    pub(super) fn new(rx: BranchReceiver<Arc<Vec<B>>>, abort: Arc<SharedAbort>) -> Self {
+        Self {
+            rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            _abort: abort,
+        }
+    }
+}
+
+impl<B: Clone + Send + Sync + 'static> StepOperator for BroadcastReceiver<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                let rx = Arc::clone(&self.rx);
+                StepAction::Await(Box::pin(async move {
+                    let mut guard = rx.lock_owned().await;
+                    match guard.recv().await {
+                        Some(Ok(arc)) => {
+                            let vec = match Arc::try_unwrap(arc) {
+                                Ok(v) => v,
+                                Err(arc) => (*arc).clone(),
+                            };
+                            Ok(Some(pack_chunk(vec)))
+                        }
+                        Some(Err(e)) => Err(e.into_pipe_error()),
+                        None => Ok(None),
+                    }
+                }))
             }
-        })
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
     }
 }
 
 pub(super) struct PullTakeWhile<B, F> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) f: F,
     pub(super) done: bool,
+    pub(super) _marker: PhantomData<fn(&B)>,
 }
 
-impl<B: Send + 'static, F: Fn(&B) -> bool + Send + 'static> PullOperator<B>
-    for PullTakeWhile<B, F>
-{
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            if self.done {
-                return Ok(None);
+impl<B: Send + 'static, F: Fn(&B) -> bool + Send + 'static> StepOperator for PullTakeWhile<B, F> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
             }
-            match self.child.next_chunk().await? {
-                Some(chunk) => {
-                    let mut taken = Vec::new();
-                    for item in chunk {
-                        if (self.f)(&item) {
-                            taken.push(item);
-                        } else {
-                            self.done = true;
-                            break;
-                        }
-                    }
-                    if taken.is_empty() {
-                        Ok(None)
+            StepInput::Chunk(Some(chunk)) => {
+                let mut taken = Vec::new();
+                for item in unpack_chunk::<B>(chunk) {
+                    if (self.f)(&item) {
+                        taken.push(item);
                     } else {
-                        Ok(Some(taken))
+                        self.done = true;
+                        break;
                     }
                 }
-                None => Ok(None),
+                if taken.is_empty() {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(taken)))
+                }
             }
-        })
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
 pub(super) struct PullSkipWhile<B, F> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) f: F,
     pub(super) skipping: bool,
+    pub(super) _marker: PhantomData<fn(&B)>,
 }
 
-impl<B: Send + 'static, F: Fn(&B) -> bool + Send + 'static> PullOperator<B>
-    for PullSkipWhile<B, F>
-{
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            loop {
-                match pull_next(&mut *self.child).await? {
-                    Some(chunk) => {
-                        if !self.skipping {
-                            return Ok(Some(chunk));
+impl<B: Send + 'static, F: Fn(&B) -> bool + Send + 'static> StepOperator for PullSkipWhile<B, F> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) => {
+                if !self.skipping {
+                    return StepAction::Emit(Some(chunk));
+                }
+                let mut rest = Vec::new();
+                for item in unpack_chunk::<B>(chunk) {
+                    if self.skipping {
+                        if !(self.f)(&item) {
+                            self.skipping = false;
+                            rest.push(item);
                         }
-                        let mut rest = Vec::new();
-                        for item in chunk {
-                            if self.skipping {
-                                if !(self.f)(&item) {
-                                    self.skipping = false;
-                                    rest.push(item);
-                                }
-                            } else {
-                                rest.push(item);
-                            }
-                        }
-                        if !rest.is_empty() {
-                            return Ok(Some(rest));
-                        }
+                    } else {
+                        rest.push(item);
                     }
-                    None => return Ok(None),
+                }
+                if rest.is_empty() {
+                    StepAction::PullChild(0)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(rest)))
                 }
             }
-        })
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
-/// Groups elements into batches of `size`. Elements short of a full batch
-/// wait for the next source chunk, so only the final batch is short.
 pub(super) struct PullChunks<B> {
-    child: Box<dyn PullOperator<B>>,
+    child: Option<Box<dyn StepOperator>>,
     size: usize,
     pending: VecDeque<B>,
     done: bool,
 }
 
-impl<B> PullChunks<B> {
-    pub(super) fn new(child: Box<dyn PullOperator<B>>, size: usize) -> Self {
+impl<B: Send + 'static> PullChunks<B> {
+    pub(super) fn new(child: Box<dyn StepOperator>, size: usize) -> Self {
         Self {
-            child,
+            child: Some(child),
             size,
             pending: VecDeque::new(),
             done: false,
         }
     }
-}
 
-impl<B: Send + 'static> PullOperator<Vec<B>> for PullChunks<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, Vec<B>> {
-        Box::pin(async move {
-            while !self.done && self.pending.len() < self.size {
-                match pull_next(&mut *self.child).await? {
-                    Some(chunk) => self.pending.extend(chunk),
-                    None => self.done = true,
-                }
-            }
-            if self.pending.is_empty() {
-                return Ok(None);
-            }
-            let mut batches = Vec::with_capacity(self.pending.len() / self.size + 1);
-            while self.pending.len() >= self.size {
-                batches.push(self.pending.drain(..self.size).collect());
-            }
-            if self.done && !self.pending.is_empty() {
-                batches.push(self.pending.drain(..).collect());
-            }
-            Ok(Some(batches))
-        })
+    fn advance(&mut self) -> StepAction {
+        if !self.done && self.pending.len() < self.size {
+            return StepAction::PullChild(0);
+        }
+        if self.pending.is_empty() {
+            return StepAction::Emit(None);
+        }
+        let mut batches: Vec<Vec<B>> = Vec::with_capacity(self.pending.len() / self.size + 1);
+        while self.pending.len() >= self.size {
+            batches.push(self.pending.drain(..self.size).collect());
+        }
+        if self.done && !self.pending.is_empty() {
+            batches.push(self.pending.drain(..).collect());
+        }
+        StepAction::Emit(Some(pack_chunk(batches)))
     }
 }
 
-pub(super) struct PullEvalMap<B, F> {
-    pub(super) child: Box<dyn PullOperator<B>>,
-    pub(super) f: F,
+impl<B: Send + 'static> StepOperator for PullChunks<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => self.advance(),
+            StepInput::Chunk(Some(chunk)) => {
+                self.pending.extend(unpack_chunk::<B>(chunk));
+                self.advance()
+            }
+            StepInput::Chunk(None) => {
+                self.done = true;
+                self.advance()
+            }
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
 }
 
-impl<A: Send + 'static, B: Send + 'static, Fut, F> PullOperator<B> for PullEvalMap<A, F>
+pub(super) struct PullEvalMap<A, B, F> {
+    pub(super) child: Option<Box<dyn StepOperator>>,
+    pub(super) f: Arc<F>,
+    pub(super) awaiting: bool,
+    pub(super) _marker: PhantomData<fn(A) -> B>,
+}
+
+impl<A: Send + 'static, B: Send + 'static, Fut, F> StepOperator for PullEvalMap<A, B, F>
 where
-    Fut: Future<Output = Result<B, PipeError>> + Send,
-    F: Fn(A) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<B, PipeError>> + Send + 'static,
+    F: Fn(A) -> Fut + Send + Sync + 'static,
 {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            match self.child.next_chunk().await? {
-                Some(chunk) => {
-                    let mut result = Vec::with_capacity(chunk.len());
-                    for item in chunk {
-                        result.push((self.f)(item).await?);
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) if !self.awaiting => {
+                let items = unpack_chunk::<A>(chunk);
+                let f = Arc::clone(&self.f);
+                self.awaiting = true;
+                StepAction::Await(Box::pin(async move {
+                    let mut result = Vec::with_capacity(items.len());
+                    for item in items {
+                        result.push(f(item).await?);
                     }
-                    Ok(Some(result))
-                }
-                None => Ok(None),
+                    Ok(Some(pack_chunk(result)))
+                }))
             }
-        })
+            StepInput::Chunk(opt) => {
+                self.awaiting = false;
+                StepAction::Emit(opt)
+            }
+            StepInput::Error(e) => {
+                self.awaiting = false;
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
 pub(super) struct PullEvalFilter<B, F> {
-    pub(super) child: Box<dyn PullOperator<B>>,
-    pub(super) f: F,
+    pub(super) child: Option<Box<dyn StepOperator>>,
+    pub(super) f: Arc<F>,
+    pub(super) awaiting: bool,
+    pub(super) _marker: PhantomData<fn(&B)>,
 }
 
-impl<B: Send + 'static, Fut, F> PullOperator<B> for PullEvalFilter<B, F>
+impl<B: Send + 'static, Fut, F> StepOperator for PullEvalFilter<B, F>
 where
-    Fut: Future<Output = Result<bool, PipeError>> + Send,
-    F: Fn(&B) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<bool, PipeError>> + Send + 'static,
+    F: Fn(&B) -> Fut + Send + Sync + 'static,
 {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            loop {
-                match pull_next(&mut *self.child).await? {
-                    Some(chunk) => {
-                        let mut filtered = Vec::new();
-                        for item in chunk {
-                            if (self.f)(&item).await? {
-                                filtered.push(item);
-                            }
-                        }
-                        if !filtered.is_empty() {
-                            return Ok(Some(filtered));
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) if !self.awaiting => {
+                let items = unpack_chunk::<B>(chunk);
+                let f = Arc::clone(&self.f);
+                self.awaiting = true;
+                StepAction::Await(Box::pin(async move {
+                    let mut filtered = Vec::new();
+                    for item in items {
+                        if f(&item).await? {
+                            filtered.push(item);
                         }
                     }
-                    None => return Ok(None),
-                }
+                    if filtered.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(pack_chunk(filtered)))
+                    }
+                }))
             }
-        })
+            StepInput::Chunk(Some(chunk)) => {
+                self.awaiting = false;
+                StepAction::Emit(Some(chunk))
+            }
+            StepInput::Chunk(None) if self.awaiting => {
+                self.awaiting = false;
+                StepAction::PullChild(0)
+            }
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => {
+                self.awaiting = false;
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
 pub(super) struct PullEvalTap<B, F> {
-    pub(super) child: Box<dyn PullOperator<B>>,
-    pub(super) f: F,
+    pub(super) child: Option<Box<dyn StepOperator>>,
+    pub(super) f: Arc<F>,
+    pub(super) awaiting: bool,
+    pub(super) _marker: PhantomData<fn(&B)>,
 }
 
-impl<B: Send + Sync + 'static, Fut, F> PullOperator<B> for PullEvalTap<B, F>
+impl<B: Send + Sync + 'static, Fut, F> StepOperator for PullEvalTap<B, F>
 where
-    Fut: Future<Output = Result<(), PipeError>> + Send,
-    F: Fn(&B) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), PipeError>> + Send + 'static,
+    F: Fn(&B) -> Fut + Send + Sync + 'static,
 {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            match self.child.next_chunk().await? {
-                Some(chunk) => {
-                    for item in &chunk {
-                        (self.f)(item).await?;
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) if !self.awaiting => {
+                let items = unpack_chunk::<B>(chunk);
+                let f = Arc::clone(&self.f);
+                self.awaiting = true;
+                StepAction::Await(Box::pin(async move {
+                    for item in &items {
+                        f(item).await?;
                     }
-                    Ok(Some(chunk))
-                }
-                None => Ok(None),
+                    Ok(Some(pack_chunk(items)))
+                }))
             }
-        })
+            StepInput::Chunk(opt) => {
+                self.awaiting = false;
+                StepAction::Emit(opt)
+            }
+            StepInput::Error(e) => {
+                self.awaiting = false;
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
 pub(super) struct PullHandleError<B: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) handler: Box<dyn Fn(PipeError) -> Pipe<B> + Send>,
-    pub(super) fallback: Option<Box<dyn PullOperator<B>>>,
+    pub(super) fallback: Option<Box<dyn StepOperator>>,
+    pub(super) in_fallback: bool,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullHandleError<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            // If we're in fallback mode, drain the fallback pipe
-            if let Some(ref mut fb) = self.fallback {
-                return fb.next_chunk().await;
-            }
-            match self.child.next_chunk().await {
-                Ok(chunk) => Ok(chunk),
-                Err(e) => {
-                    // Switch to fallback stream
-                    let pipe = (self.handler)(e);
-                    self.fallback = Some(pipe.into_pull());
-                    // Pull first chunk from fallback
-                    self.fallback.as_mut().unwrap().next_chunk().await
+impl<B: Send + 'static> StepOperator for PullHandleError<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.in_fallback {
+                    match self.fallback.take() {
+                        Some(fb) => StepAction::PushSub(fb),
+                        None => StepAction::Emit(None),
+                    }
+                } else {
+                    StepAction::PullChild(0)
                 }
             }
-        })
+            StepInput::SubChunk(chunk, fb) => {
+                self.fallback = Some(fb);
+                StepAction::Emit(Some(chunk))
+            }
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => {
+                if self.in_fallback {
+                    StepAction::Fail(e)
+                } else {
+                    self.in_fallback = true;
+                    if let Some(c) = self.child.take() {
+                        drop_operator(c);
+                    }
+                    let fb = (self.handler)(e).into_step();
+                    StepAction::PushSub(fb)
+                }
+            }
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+        if let Some(fb) = self.fallback.take() {
+            out.push(fb);
+        }
     }
 }
 
 pub(super) struct PullRetry<B: Send + 'static> {
     pub(super) factory: Box<dyn Fn() -> Pipe<B> + Send>,
-    pub(super) current: Option<Box<dyn PullOperator<B>>>,
+    pub(super) current: Option<Box<dyn StepOperator>>,
     pub(super) remaining: usize,
+    pub(super) done: bool,
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullRetry<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            loop {
-                if self.current.is_none() {
-                    if self.remaining == 0 {
-                        return Err(PipeError::RetryExhausted);
-                    }
-                    self.remaining -= 1;
-                    self.current = Some((self.factory)().into_pull());
+impl<B: Send + 'static> StepOperator for PullRetry<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done {
+                    return StepAction::Emit(None);
                 }
-                match self.current.as_mut().unwrap().next_chunk().await {
-                    Ok(chunk) => return Ok(chunk),
-                    Err(_e) if self.remaining > 0 => {
-                        self.current = None; // retry
-                    }
-                    Err(e) => return Err(e),
+                if let Some(cur) = self.current.take() {
+                    return StepAction::PushSub(cur);
+                }
+                if self.remaining == 0 {
+                    self.done = true;
+                    return StepAction::Fail(PipeError::RetryExhausted);
+                }
+                self.remaining -= 1;
+                StepAction::PushSub((self.factory)().into_step())
+            }
+            StepInput::SubChunk(chunk, cur) => {
+                self.current = Some(cur);
+                StepAction::Emit(Some(chunk))
+            }
+            StepInput::Chunk(None) => {
+                self.done = true;
+                StepAction::Emit(None)
+            }
+            StepInput::Error(e) => {
+                if self.remaining > 0 {
+                    self.remaining -= 1;
+                    StepAction::PushSub((self.factory)().into_step())
+                } else {
+                    self.done = true;
+                    StepAction::Fail(e)
                 }
             }
-        })
+            StepInput::Chunk(Some(_)) => unreachable!(),
+        }
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.current.take() {
+            out.push(c);
+        }
     }
 }
 
-pub(super) struct PullConcurrently<B: Send + 'static> {
-    pub(super) inner: Box<dyn PullOperator<B>>,
+pub(super) struct PullConcurrently {
+    pub(super) inner: Option<Box<dyn StepOperator>>,
     pub(super) bg_error: tokio::sync::watch::Receiver<Option<crate::panic::SharedError>>,
     pub(super) abort: Option<tokio::task::AbortHandle>,
 }
 
-impl<B: Send + 'static> Drop for PullConcurrently<B> {
+impl Drop for PullConcurrently {
     fn drop(&mut self) {
         if let Some(handle) = self.abort.take() {
             handle.abort();
@@ -1035,103 +1608,175 @@ impl<B: Send + 'static> Drop for PullConcurrently<B> {
     }
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullConcurrently<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            if let Some(e) = &*self.bg_error.borrow() {
-                return Err(e.clone().into_pipe_error());
-            }
-            // The main pull keeps running while the background is quiet. A
-            // background that finished cleanly drops its sender, which
-            // disables the failure branch rather than ending the pull.
-            let main = self.inner.next_chunk();
-            tokio::select! {
-                biased;
-                chunk = main => chunk,
-                Ok(failure) = self.bg_error.wait_for(Option::is_some) => {
-                    Err(failure.clone().expect("waited for a failure").into_pipe_error())
+impl StepOperator for PullConcurrently {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.inner.is_none() {
+                    return StepAction::Emit(None);
+                }
+                StepAction::PullChildGuarded {
+                    slot: 0,
+                    guard: StepGuard::BgError(self.bg_error.clone()),
                 }
             }
-        })
+            StepInput::Chunk(opt) => StepAction::Emit(opt),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
     }
-}
 
-pub(super) struct PullAttempt<B: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
-    done: bool,
-}
-
-impl<B: Send + 'static> PullAttempt<B> {
-    pub(super) fn new(child: Box<dyn PullOperator<B>>) -> Self {
-        Self { child, done: false }
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.inner.take()
     }
-}
 
-impl<B: Send + 'static> PullOperator<Result<B, PipeError>> for PullAttempt<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, Result<B, PipeError>> {
-        Box::pin(async move {
-            if self.done {
-                return Ok(None);
-            }
-            match self.child.next_chunk().await {
-                Ok(Some(chunk)) => Ok(Some(chunk.into_iter().map(Ok).collect())),
-                Ok(None) => Ok(None),
-                Err(e) => {
-                    self.done = true;
-                    Ok(Some(vec![Err(e)]))
-                }
-            }
-        })
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.inner = Some(child);
     }
-}
 
-pub(super) struct PullNoneTerminate<B: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
-    pub(super) done: bool,
-}
-
-impl<B: Send + 'static> PullOperator<Option<B>> for PullNoneTerminate<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, Option<B>> {
-        Box::pin(async move {
-            if self.done {
-                return Ok(None);
-            }
-            match self.child.next_chunk().await? {
-                Some(chunk) => Ok(Some(chunk.into_iter().map(Some).collect())),
-                None => {
-                    self.done = true;
-                    Ok(Some(vec![None]))
-                }
-            }
-        })
-    }
-}
-
-/// Unwraps elements until the first `None`, after which the pipe is over
-/// and the source is never pulled again.
-pub(super) struct PullUnNoneTerminate<B: Send + 'static> {
-    child: Box<dyn PullOperator<Option<B>>>,
-    terminated: bool,
-}
-
-impl<B: Send + 'static> PullUnNoneTerminate<B> {
-    pub(super) fn new(child: Box<dyn PullOperator<Option<B>>>) -> Self {
-        Self {
-            child,
-            terminated: false,
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.inner.take() {
+            out.push(c);
         }
     }
 }
 
-impl<B: Send + 'static> PullOperator<B> for PullUnNoneTerminate<B> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            while !self.terminated {
-                let Some(chunk) = pull_next(&mut *self.child).await? else {
-                    return Ok(None);
-                };
-                let mut items = Vec::with_capacity(chunk.len());
-                for item in chunk {
+pub(super) struct PullAttempt<B: Send + 'static> {
+    child: Option<Box<dyn StepOperator>>,
+    done: bool,
+    _marker: PhantomData<fn() -> B>,
+}
+
+impl<B: Send + 'static> PullAttempt<B> {
+    pub(super) fn new(child: Box<dyn StepOperator>) -> Self {
+        Self {
+            child: Some(child),
+            done: false,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<B: Send + 'static> StepOperator for PullAttempt<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
+            }
+            StepInput::Chunk(Some(chunk)) => {
+                let wrapped: Vec<Result<B, PipeError>> =
+                    unpack_chunk::<B>(chunk).into_iter().map(Ok).collect();
+                StepAction::Emit(Some(pack_chunk(wrapped)))
+            }
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => {
+                self.done = true;
+                StepAction::Emit(Some(pack_chunk(vec![Err::<B, PipeError>(e)])))
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
+pub(super) struct PullNoneTerminate<B: Send + 'static> {
+    pub(super) child: Option<Box<dyn StepOperator>>,
+    pub(super) done: bool,
+    pub(super) _marker: PhantomData<fn() -> B>,
+}
+
+impl<B: Send + 'static> StepOperator for PullNoneTerminate<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
+            }
+            StepInput::Chunk(Some(chunk)) => {
+                let wrapped: Vec<Option<B>> =
+                    unpack_chunk::<B>(chunk).into_iter().map(Some).collect();
+                StepAction::Emit(Some(pack_chunk(wrapped)))
+            }
+            StepInput::Chunk(None) => {
+                self.done = true;
+                StepAction::Emit(Some(pack_chunk(vec![None::<B>])))
+            }
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
+pub(super) struct PullUnNoneTerminate<B: Send + 'static> {
+    child: Option<Box<dyn StepOperator>>,
+    terminated: bool,
+    _marker: PhantomData<fn() -> B>,
+}
+
+impl<B: Send + 'static> PullUnNoneTerminate<B> {
+    pub(super) fn new(child: Box<dyn StepOperator>) -> Self {
+        Self {
+            child: Some(child),
+            terminated: false,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<B: Send + 'static> StepOperator for PullUnNoneTerminate<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.terminated {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
+            }
+            StepInput::Chunk(Some(chunk)) => {
+                let raw = unpack_chunk::<Option<B>>(chunk);
+                let mut items = Vec::with_capacity(raw.len());
+                for item in raw {
                     match item {
                         Some(item) => items.push(item),
                         None => {
@@ -1141,16 +1786,36 @@ impl<B: Send + 'static> PullOperator<B> for PullUnNoneTerminate<B> {
                     }
                 }
                 if !items.is_empty() {
-                    return Ok(Some(items));
+                    StepAction::Emit(Some(pack_chunk(items)))
+                } else if self.terminated {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
                 }
             }
-            Ok(None)
-        })
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
-/// An element paired with its sort key. Ordered by key only, so the
-/// element type itself need not be `Ord`.
 pub(super) struct Keyed<K, B> {
     pub(super) key: K,
     pub(super) item: B,
@@ -1176,72 +1841,133 @@ impl<K: Ord, B> Ord for Keyed<K, B> {
     }
 }
 
-/// Bounded top-N operator: keeps at most `k` elements with the largest
-/// keys in a min-heap (O(k) memory), then emits them in descending key
-/// order once the child is exhausted.
 pub(super) struct PullTopN<B: Send + 'static, K: Ord + Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     pub(super) k: usize,
     pub(super) key_fn: Arc<dyn Fn(&B) -> K + Send + Sync>,
     pub(super) heap: BinaryHeap<Reverse<Keyed<K, B>>>,
     pub(super) done: bool,
 }
 
-impl<B: Send + 'static, K: Ord + Send + 'static> PullOperator<B> for PullTopN<B, K> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
-        Box::pin(async move {
-            if self.done || self.k == 0 {
-                self.done = true;
-                return Ok(None);
+impl<B: Send + 'static, K: Ord + Send + 'static> StepOperator for PullTopN<B, K> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done || self.k == 0 {
+                    self.done = true;
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
             }
-            while let Some(chunk) = pull_next(&mut *self.child).await? {
-                for item in chunk {
+            StepInput::Chunk(Some(chunk)) => {
+                for item in unpack_chunk::<B>(chunk) {
                     let key = (self.key_fn)(&item);
                     self.heap.push(Reverse(Keyed { key, item }));
                     if self.heap.len() > self.k {
                         self.heap.pop();
                     }
                 }
+                StepAction::PullChild(0)
             }
-            self.done = true;
-            // `into_sorted_vec` on `Reverse<_>` yields descending key order.
-            let out: Vec<B> = std::mem::take(&mut self.heap)
-                .into_sorted_vec()
-                .into_iter()
-                .map(|Reverse(keyed)| keyed.item)
-                .collect();
-            if out.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(out))
+            StepInput::Chunk(None) => {
+                self.done = true;
+                let out: Vec<B> = std::mem::take(&mut self.heap)
+                    .into_sorted_vec()
+                    .into_iter()
+                    .map(|Reverse(keyed)| keyed.item)
+                    .collect();
+                if out.is_empty() {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(out)))
+                }
             }
-        })
+            StepInput::Error(e) => {
+                self.done = true;
+                self.heap.clear();
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
 
-/// Blocking operator: drains the child to completion, transforms the
-/// whole buffer, then emits the result as a single chunk.
 pub(super) struct PullFoldCollect<B: Send + 'static, C: Send + 'static> {
-    pub(super) child: Box<dyn PullOperator<B>>,
+    pub(super) child: Option<Box<dyn StepOperator>>,
     #[allow(clippy::type_complexity)]
     pub(super) transform: Arc<dyn Fn(Vec<B>) -> Result<Vec<C>, PipeError> + Send + Sync>,
+    pub(super) buffer: Vec<B>,
     pub(super) done: bool,
 }
 
-impl<B: Send + 'static, C: Send + 'static> PullOperator<C> for PullFoldCollect<B, C> {
-    fn next_chunk(&mut self) -> ChunkFut<'_, C> {
-        Box::pin(async move {
-            if self.done {
-                return Ok(None);
+impl<B: Send + 'static, C: Send + 'static> StepOperator for PullFoldCollect<B, C> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
             }
-            self.done = true;
-            let buffer = collect_all(&mut *self.child).await?;
-            let out = (self.transform)(buffer)?;
-            if out.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(out))
+            StepInput::Chunk(Some(chunk)) => {
+                let items = unpack_chunk::<B>(chunk);
+                if self.buffer.is_empty() {
+                    self.buffer = items;
+                } else {
+                    self.buffer.reserve(items.len());
+                    self.buffer.extend(items);
+                }
+                StepAction::PullChild(0)
             }
-        })
+            StepInput::Chunk(None) => {
+                self.done = true;
+                let buffer = std::mem::take(&mut self.buffer);
+                match (self.transform)(buffer) {
+                    Ok(out) if out.is_empty() => StepAction::Emit(None),
+                    Ok(out) => StepAction::Emit(Some(pack_chunk(out))),
+                    Err(e) => StepAction::Fail(e),
+                }
+            }
+            StepInput::Error(e) => {
+                self.done = true;
+                self.buffer.clear();
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
     }
 }
