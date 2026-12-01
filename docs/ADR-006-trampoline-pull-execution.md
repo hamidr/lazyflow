@@ -1,7 +1,7 @@
 ---
 id: ADR-006
 title: Trampoline Pull Execution and Iterative Pipeline Graph
-status: accepted
+status: implementing
 date: 2026-12-01
 status_date: 2026-12-01
 summary: Replace recursive pull futures and closure factories with an iterative plan graph and heap-stack trampoline
@@ -152,3 +152,14 @@ construction, polling, and drop:
 - **G5 (No throughput cliff):** benchmark `from_iter -> map -> filter -> collect`
   over 1M elements (chunked) before and after; regression is within 10% (or
   faster due to removing per-stage boxed futures).
+
+## Tasks
+
+- [ ] T1 Core trampoline engine (`PlanNode`, `AnyChunk`, `StepOperator`, `PullDriver` with scoped async guards, centralized ADR-005 budget, `PullOperator` impl, and iterative drop) with unit tests
+- [ ] T2 Single cutover of `Pipe<B>`, all internal pull operators, and direct `Pipe::into_driver()` terminals/drains; delete old recursive internal `PullOperator` impls; TDD red->green tests for G1, G2, G3 and nested timeout/concurrently guards (after: T1)
+- [ ] T3 Benchmark `from_iter -> map -> filter -> collect` over 1M elements against parent baseline, tune if regression exceeds 10%, and record figures in ADR-006 (after: T2)
+- [ ] G1 `cargo test trampoline_deep_linear_10000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
+- [ ] G2 `cargo test trampoline_deep_zip_and_chain_2000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
+- [ ] G3 `cargo test trampoline_deep_flat_map_2000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
+- [ ] G4 `scripts/gate.sh` passes including all ADR-005 cooperative-budget tests (after: T2, T3)
+- [ ] G5 1M-element `from_iter -> map -> filter -> collect` benchmark within 10% of baseline or faster (after: T3)
