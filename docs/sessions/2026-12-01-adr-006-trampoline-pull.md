@@ -8,6 +8,7 @@ Plan: ADR-006 (Trampoline Pull Execution and Iterative Pipeline Graph)
 - [x] S2 done p1 work required ADR-006 T2 Single cutover of Pipe<B>, all internal pull operators, and direct Pipe::into_driver() terminals/drains; delete old recursive internal PullOperator impls; TDD red->green tests for G1, G2, G3 and nested timeout/concurrently guards (after: S1)
   result: merged 584f584 after S12 PASS; all 5 stack tests in tests/trampoline_stack.rs red SIGABRT -> green 0.89s on 256 KiB debug thread; gate.sh 475 passed, 0 failed
 - [ ] S3 running p1 work required ADR-006 T3 Benchmark from_iter -> map -> filter -> collect over 1M elements against parent baseline, tune if regression exceeds 10%, and record figures in ADR-006 (after: S2)
+  result: worker commit 2dfc733 on adr-006-t3 (/Users/hamid/Src/lazyflow/tmp/wt-adr-006-t3); 1M bench baseline df6be47 1.4355 ms, untuned 1.7265 ms (+20.3%), tuned 1.5234 ms (+6.1%, within 10% G5 budget); gate.sh 475 passed, 0 failed; awaiting review S13
 - [x] S4 done p1 gate required ADR-006 G1 cargo test trampoline_deep_linear_10000_on_256k_stack passes on a 256 KiB thread in debug mode (after: S2)
   result: PASS in main: test trampoline_deep_linear_10000_on_256k_stack ... ok (1 passed)
 - [x] S5 done p1 gate required ADR-006 G2 cargo test trampoline_deep_zip_and_chain_2000_on_256k_stack passes on a 256 KiB thread in debug mode (after: S2)
@@ -23,3 +24,4 @@ Plan: ADR-006 (Trampoline Pull Execution and Iterative Pipeline Graph)
   result: PASS; all 4 S10 findings resolved cleanly; gate.sh 472 passed, 0 failed
 - [x] S12 done p1 review required S2 Review S2 branch adr-006-t2 at 76b96f1
   result: PASS; zero high/medium findings; low: PullOnFinalize post-EOF guard in StepInput::Start (optional)
+- [ ] S13 running p1 review required S3 Review S3 branch adr-006-t3 at 2dfc733
