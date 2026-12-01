@@ -6,6 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-01
+
 ### Documentation
 - **lazyflow**: `try_map` and `try_filter_map` rows in the README operator
   table. Their docs and tests now pin that an `Err` discards the results of
