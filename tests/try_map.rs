@@ -60,3 +60,24 @@ async fn try_map_does_not_run_after_an_err() {
     assert!(result.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn try_map_discards_the_oks_before_an_err_in_the_same_chunk() {
+    let emitted = std::sync::Mutex::new(Vec::new());
+    let err = Pipe::from_iter(vec![1i64, 2, 3])
+        .try_map(|x| {
+            if x == 3 {
+                Err(PipeError::Custom("three".into()))
+            } else {
+                Ok(x)
+            }
+        })
+        .for_each(|x| emitted.lock().unwrap().push(x))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PipeError::Custom(e) if e.to_string() == "three"),
+        "{err:?}"
+    );
+    assert!(emitted.lock().unwrap().is_empty());
+}

@@ -253,6 +253,8 @@ async fn double(x: i64) -> i64 { x * 2 }
 | `map(f)` | Transform elements (may change type) |
 | `filter(p)` | Keep matching elements |
 | `and_then(f)` | Fused map + filter via `Option` |
+| `try_map(f)` | Fallible map: the first `Err` ends the stream, discarding earlier results of the same chunk |
+| `try_filter_map(f)` | Fallible `and_then` via `Result<Option<_>>`: the first `Err` ends the stream, discarding earlier results of the same chunk |
 | `flat_map(f)` / `switch_map(f)` | One-to-many / latest-wins expansion |
 | `scan(init, f)` | Stateful transform |
 | `tap(f)` / `inspect(f)` | Side-effect, pass through |

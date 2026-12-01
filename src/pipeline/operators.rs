@@ -32,7 +32,8 @@ impl<B: Send + 'static> Pipe<B> {
     /// Transform each element with a fallible function (may change type).
     ///
     /// The first `Err` ends the pipe with that error: the pull that reaches it
-    /// fails and `f` is not called on any later element.
+    /// fails and `f` is not called on any later element. Results from earlier
+    /// elements of the same chunk are discarded with it.
     pub fn try_map<C: Send + 'static>(
         self,
         f: impl Fn(B) -> Result<C, crate::pull::PipeError> + Send + Sync + 'static,
@@ -71,7 +72,8 @@ impl<B: Send + 'static> Pipe<B> {
     ///
     /// `Ok(Some(c))` emits `c` and `Ok(None)` drops the element. The first
     /// `Err` ends the pipe with that error: the pull that reaches it fails and
-    /// `f` is not called on any later element.
+    /// `f` is not called on any later element. Results from earlier elements of
+    /// the same chunk are discarded with it.
     pub fn try_filter_map<C: Send + 'static>(
         self,
         f: impl Fn(B) -> Result<Option<C>, crate::pull::PipeError> + Send + Sync + 'static,
