@@ -48,6 +48,7 @@ pub mod sink;
 pub mod stream;
 mod task;
 pub mod topic;
+pub(crate) mod trampoline;
 pub mod transform;
 
 pub use lazyflow_macros::{operator, pipe_fn, pull_operator};
