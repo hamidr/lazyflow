@@ -1,7 +1,7 @@
 ---
 id: ADR-006
 title: Trampoline Pull Execution and Iterative Pipeline Graph
-status: proposed
+status: accepted
 date: 2026-12-01
 status_date: 2026-12-01
 summary: Replace recursive pull futures and closure factories with an iterative plan graph and heap-stack trampoline
