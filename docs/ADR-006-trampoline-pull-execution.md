@@ -166,5 +166,5 @@ construction, polling, and drop:
 - [x] G1 `cargo test trampoline_deep_linear_10000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
 - [x] G2 `cargo test trampoline_deep_zip_and_chain_2000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
 - [x] G3 `cargo test trampoline_deep_flat_map_2000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
-- [ ] G4 `scripts/gate.sh` passes including all ADR-005 cooperative-budget tests (after: T2, T3)
-- [ ] G5 1M-element `from_iter -> map -> filter -> collect` benchmark within 10% of baseline or faster (after: T3)
+- [x] G4 `scripts/gate.sh` passes including all ADR-005 cooperative-budget tests (after: T2, T3)
+- [x] G5 1M-element `from_iter -> map -> filter -> collect` benchmark within 10% of baseline or faster (after: T3)
