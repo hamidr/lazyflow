@@ -26,6 +26,9 @@ assert_eq!(result, vec![20, 40, 60]);
   naturally slows the producer. No unbounded buffering.
 - **Type-changing**: operators like `.map()` and `.flat_map()` change the
   element type through the chain, fully checked at compile time
+- **Stack-safe**: building, pulling, nested `flat_map`/`zip`/`chain`/`timeout`/
+  `concurrently`, and dropping run on an iterative heap-stack trampoline in O(1)
+  OS stack depth (thousands of stages run on a 256 KiB thread)
 
 ## Getting started
 

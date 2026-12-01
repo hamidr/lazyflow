@@ -54,7 +54,9 @@ impl<B: Send + 'static> Emitter<B> {
 /// `Pipe` is a blueprint -- it describes a pipeline of operations but
 /// does not execute until a terminal (`.collect()`, `.fold()`, etc.) is
 /// called. Because it is a description, `Pipe` implements [`Clone`]:
-/// each clone materializes an independent operator chain.
+/// each clone materializes an independent operator chain. Construction,
+/// pull execution, nested `flat_map`/`zip`/`chain`/`timeout`/`concurrently`,
+/// and drop run iteratively on a heap-stack trampoline in O(1) OS stack depth.
 ///
 /// ```ignore
 /// let result = Pipe::from_iter(1..=10)

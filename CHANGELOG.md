@@ -6,6 +6,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-01
+
+### Changed
+- **lazyflow**: replace recursive pull futures and nested factory closures with
+  an iterative plan graph and heap-stack trampoline (`PullDriver`), with
+  driver-managed scoped guards for `timeout` and `concurrently`, direct root
+  driving in terminals and drains, centralized cooperative budgeting, and
+  iterative drop. Deep linear chains (10,000+ stages), nested `zip`/`chain`/
+  `timeout`/`concurrently`, and recursive `flat_map` (2,000+ levels) now build,
+  pull, and drop in O(1) OS stack depth on 256 KiB debug threads, with no
+  public API change.
+
 ## [0.14.3] - 2026-12-01
 
 ### Documentation
