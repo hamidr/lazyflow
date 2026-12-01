@@ -2,10 +2,10 @@
 
 Plan: ADR-006 (Trampoline Pull Execution and Iterative Pipeline Graph)
 
-- [ ] S1 running p1 work required ADR-006 T1 Core trampoline engine (PlanNode, AnyChunk, StepOperator, PullDriver with scoped async guards, centralized ADR-005 budget, PullOperator impl, and iterative drop) with unit tests
+- [x] S1 done p1 work required ADR-006 T1 Core trampoline engine (PlanNode, AnyChunk, StepOperator, PullDriver with scoped async guards, centralized ADR-005 budget, PullOperator impl, and iterative drop) with unit tests
   result: attempt 1: worker commit 09702e8 on adr-006-t1 (/Users/hamid/Src/lazyflow/tmp/wt-adr-006-t1); S10 FAIL (guards never fire on sync loops; ADR refs/inline comments; missing inner<outer timeout test); retrying attempt 2 on same worktree
-  result: attempt 2: worker commit c10ab03 on adr-006-t1; active_guards + check_sync_guards + expired timeout on entry + inner<outer recovery test + comments cleaned + helpers factored; 20 trampoline tests + gate.sh (472 passed) green; awaiting review S11
-- [ ] S2 pending p1 work required ADR-006 T2 Single cutover of Pipe<B>, all internal pull operators, and direct Pipe::into_driver() terminals/drains; delete old recursive internal PullOperator impls; TDD red->green tests for G1, G2, G3 and nested timeout/concurrently guards (after: S1)
+  result: attempt 2: merged bd01c0d after S11 PASS; active_guards + check_sync_guards + expired timeout on entry + inner<outer recovery test + comments cleaned + helpers factored; 20 trampoline tests + gate.sh (472 passed) green
+- [ ] S2 running p1 work required ADR-006 T2 Single cutover of Pipe<B>, all internal pull operators, and direct Pipe::into_driver() terminals/drains; delete old recursive internal PullOperator impls; TDD red->green tests for G1, G2, G3 and nested timeout/concurrently guards (after: S1)
 - [ ] S3 pending p1 work required ADR-006 T3 Benchmark from_iter -> map -> filter -> collect over 1M elements against parent baseline, tune if regression exceeds 10%, and record figures in ADR-006 (after: S2)
 - [ ] S4 pending p1 gate required ADR-006 G1 cargo test trampoline_deep_linear_10000_on_256k_stack passes on a 256 KiB thread in debug mode (after: S2)
 - [ ] S5 pending p1 gate required ADR-006 G2 cargo test trampoline_deep_zip_and_chain_2000_on_256k_stack passes on a 256 KiB thread in debug mode (after: S2)
@@ -15,4 +15,5 @@ Plan: ADR-006 (Trampoline Pull Execution and Iterative Pipeline Graph)
 - [ ] S9 pending p2 status required ADR-006 Report gate results and ask the user whether to set ADR-006 implemented (after: S4, S5, S6, S7, S8)
 - [x] S10 done p1 review required S1 Review S1 branch adr-006-t1 at 09702e8
   result: FAIL; high: Timeout and BgError guards never fire on synchronous non-Await loops (and Duration::ZERO timeout not checked on entry); medium: ADR refs in source comments and inline test comments; medium: missing inner<outer nested Timeout test; low: next_chunk 87 lines
-- [ ] S11 running p1 review required S1 Review S1 attempt 2 branch adr-006-t1 at c10ab03
+- [x] S11 done p1 review required S1 Review S1 attempt 2 branch adr-006-t1 at c10ab03
+  result: PASS; all 4 S10 findings resolved cleanly; gate.sh 472 passed, 0 failed
