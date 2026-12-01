@@ -369,13 +369,15 @@ impl<B: Send + 'static, F: Fn(&B) -> bool + Send + 'static> StepOperator for Pul
     fn step(&mut self, input: StepInput) -> StepAction {
         match input {
             StepInput::Start => StepAction::PullChild(0),
-            StepInput::Chunk(Some(chunk)) => {
-                let mut items = unpack_chunk::<B>(chunk);
+            StepInput::Chunk(Some(mut chunk)) => {
+                let items = chunk
+                    .downcast_mut::<Vec<B>>()
+                    .expect("trampoline chunk type mismatch");
                 items.retain(|b| (self.f)(b));
                 if items.is_empty() {
                     StepAction::PullChild(0)
                 } else {
-                    StepAction::Emit(Some(pack_chunk(items)))
+                    StepAction::Emit(Some(chunk))
                 }
             }
             StepInput::Chunk(None) => StepAction::Emit(None),

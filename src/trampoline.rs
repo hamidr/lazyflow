@@ -262,7 +262,7 @@ enum FrameOrigin {
 struct Frame {
     op: Box<dyn StepOperator>,
     origin: FrameOrigin,
-    guard: Option<StepGuard>,
+    guard: Option<Box<StepGuard>>,
 }
 
 impl Frame {
@@ -372,7 +372,7 @@ fn collect_guards(stack: &[Frame]) -> ActiveGuards {
     let mut watches: Vec<(usize, tokio::sync::watch::Receiver<Option<SharedError>>)> = Vec::new();
 
     for (idx, frame) in stack.iter().enumerate() {
-        match &frame.guard {
+        match frame.guard.as_deref() {
             Some(StepGuard::Timeout(deadline)) => {
                 if earliest_timeout.is_none_or(|(_, cur)| *deadline < cur) {
                     earliest_timeout = Some((idx, *deadline));
@@ -441,10 +441,18 @@ fn clear_frame_guard(frame: &mut Frame, active_guards: &mut usize) {
     }
 }
 
+enum SyncStepOutcome<B> {
+    Done(Result<Option<Vec<B>>, PipeError>),
+    Await(StepFuture),
+    Yield(StepInput),
+}
+
 impl<B: Send + 'static> PullDriver<B> {
     pub(crate) fn new(root: Box<dyn StepOperator>) -> Self {
+        let mut stack = Vec::with_capacity(8);
+        stack.push(Frame::root(root));
         Self {
-            stack: vec![Frame::root(root)],
+            stack,
             active_guards: 0,
             done: false,
             _marker: PhantomData,
@@ -464,7 +472,7 @@ impl<B: Send + 'static> PullDriver<B> {
         let mut earliest_expired: Option<(usize, tokio::time::Instant)> = None;
 
         for (idx, frame) in self.stack.iter().enumerate() {
-            match &frame.guard {
+            match frame.guard.as_deref() {
                 Some(StepGuard::BgError(rx)) => {
                     if let Some(err) = &*rx.borrow() {
                         return Some((idx, err.clone().into_pipe_error()));
@@ -523,7 +531,7 @@ impl<B: Send + 'static> PullDriver<B> {
             .take_child(slot)
             .expect("missing child operator at slot");
         clear_frame_guard(top, &mut self.active_guards);
-        top.guard = Some(guard);
+        top.guard = Some(Box::new(guard));
         self.active_guards += 1;
         self.stack.push(Frame::child(child, slot));
         StepInput::Start
@@ -531,24 +539,32 @@ impl<B: Send + 'static> PullDriver<B> {
 
     fn deliver_emit_to_parent(&mut self, opt: Option<AnyChunk>) -> StepInput {
         let mut finished = self.stack.pop().expect("non-root frame");
-        clear_frame_guard(&mut finished, &mut self.active_guards);
+        if self.active_guards != 0 {
+            clear_frame_guard(&mut finished, &mut self.active_guards);
+        }
         match finished.origin {
             FrameOrigin::ChildSlot { slot } => {
                 let parent = self.stack.last_mut().expect("parent frame");
-                clear_frame_guard(parent, &mut self.active_guards);
+                if self.active_guards != 0 {
+                    clear_frame_guard(parent, &mut self.active_guards);
+                }
                 parent.op.put_child(slot, finished.op);
                 StepInput::Chunk(opt)
             }
             FrameOrigin::Sub => match opt {
                 Some(chunk) => {
                     let parent = self.stack.last_mut().expect("parent frame");
-                    clear_frame_guard(parent, &mut self.active_guards);
+                    if self.active_guards != 0 {
+                        clear_frame_guard(parent, &mut self.active_guards);
+                    }
                     StepInput::SubChunk(chunk, finished.op)
                 }
                 None => {
                     drop_operator(finished.op);
                     let parent = self.stack.last_mut().expect("parent frame");
-                    clear_frame_guard(parent, &mut self.active_guards);
+                    if self.active_guards != 0 {
+                        clear_frame_guard(parent, &mut self.active_guards);
+                    }
                     StepInput::Chunk(None)
                 }
             },
@@ -576,16 +592,19 @@ impl<B: Send + 'static> PullDriver<B> {
         }
     }
 
-    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Vec<B>>, PipeError> {
-        if self.done || self.stack.is_empty() {
-            return Ok(None);
-        }
+    fn step_sync(&mut self, mut input: StepInput) -> SyncStepOutcome<B> {
+        const COOP_STEP_INTERVAL: u32 = 6;
 
-        let mut input = StepInput::Start;
+        let mut steps: u32 = 0;
         loop {
-            tokio::task::coop::consume_budget().await;
+            if steps >= COOP_STEP_INTERVAL {
+                return SyncStepOutcome::Yield(input);
+            }
+            steps += 1;
 
-            if let Some((guard_idx, error)) = self.check_sync_guards() {
+            if self.active_guards != 0
+                && let Some((guard_idx, error)) = self.check_sync_guards()
+            {
                 if let StepInput::SubChunk(_, sub) = input {
                     drop_operator(sub);
                 }
@@ -608,7 +627,58 @@ impl<B: Send + 'static> PullDriver<B> {
                     self.stack.push(Frame::sub(sub));
                     input = StepInput::Start;
                 }
-                StepAction::Await(fut) => {
+                StepAction::Await(fut) => return SyncStepOutcome::Await(fut),
+                StepAction::Emit(opt) => {
+                    if self.stack.len() == 1 {
+                        if self.active_guards != 0 {
+                            clear_frame_guard(&mut self.stack[0], &mut self.active_guards);
+                        }
+                        return SyncStepOutcome::Done(match opt {
+                            Some(chunk) => Ok(Some(unpack_chunk::<B>(chunk))),
+                            None => {
+                                self.done = true;
+                                if let Some(root) = self.stack.pop() {
+                                    drop_operator(root.op);
+                                }
+                                Ok(None)
+                            }
+                        });
+                    }
+                    input = self.deliver_emit_to_parent(opt);
+                }
+                StepAction::Fail(err) => {
+                    if self.stack.len() == 1 {
+                        if self.active_guards != 0 {
+                            clear_frame_guard(&mut self.stack[0], &mut self.active_guards);
+                        }
+                        self.done = true;
+                        if let Some(root) = self.stack.pop() {
+                            drop_operator(root.op);
+                        }
+                        return SyncStepOutcome::Done(Err(err));
+                    }
+                    input = self.deliver_fail_to_parent(err);
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Vec<B>>, PipeError> {
+        if self.done || self.stack.is_empty() {
+            return Ok(None);
+        }
+
+        tokio::task::coop::consume_budget().await;
+
+        let mut input = StepInput::Start;
+        loop {
+            match self.step_sync(input) {
+                SyncStepOutcome::Done(res) => return res,
+                SyncStepOutcome::Yield(next_input) => {
+                    tokio::task::coop::consume_budget().await;
+                    input = next_input;
+                }
+                SyncStepOutcome::Await(fut) => {
                     let guards = collect_guards(&self.stack);
                     match await_with_guards(guards, fut).await {
                         AwaitOutcome::Completed(Ok(opt)) => input = StepInput::Chunk(opt),
@@ -618,33 +688,6 @@ impl<B: Send + 'static> PullDriver<B> {
                             input = StepInput::Error(error);
                         }
                     }
-                }
-                StepAction::Emit(opt) => {
-                    if self.stack.len() == 1 {
-                        clear_frame_guard(&mut self.stack[0], &mut self.active_guards);
-                        return match opt {
-                            Some(chunk) => Ok(Some(unpack_chunk::<B>(chunk))),
-                            None => {
-                                self.done = true;
-                                if let Some(root) = self.stack.pop() {
-                                    drop_operator(root.op);
-                                }
-                                Ok(None)
-                            }
-                        };
-                    }
-                    input = self.deliver_emit_to_parent(opt);
-                }
-                StepAction::Fail(err) => {
-                    if self.stack.len() == 1 {
-                        clear_frame_guard(&mut self.stack[0], &mut self.active_guards);
-                        self.done = true;
-                        if let Some(root) = self.stack.pop() {
-                            drop_operator(root.op);
-                        }
-                        return Err(err);
-                    }
-                    input = self.deliver_fail_to_parent(err);
                 }
             }
         }

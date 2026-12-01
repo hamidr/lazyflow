@@ -163,6 +163,23 @@ fn bench_fixpoint_chain(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_from_iter_map_filter_1m(c: &mut Criterion) {
+    let rt = rt();
+    c.bench_function("from_iter -> map -> filter -> collect (1M)", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let v: Vec<i64> = Pipe::from_iter(0..1_000_000i64)
+                    .map(|x| x.wrapping_mul(3))
+                    .filter(|x| x % 2 == 0)
+                    .collect()
+                    .await
+                    .unwrap();
+                black_box(v);
+            });
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_from_iter_collect,
@@ -174,5 +191,6 @@ criterion_group!(
     bench_fold,
     bench_merge_two,
     bench_fixpoint_chain,
+    bench_from_iter_map_filter_1m,
 );
 criterion_main!(benches);

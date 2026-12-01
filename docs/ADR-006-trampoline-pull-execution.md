@@ -152,12 +152,17 @@ construction, polling, and drop:
 - **G5 (No throughput cliff):** benchmark `from_iter -> map -> filter -> collect`
   over 1M elements (chunked) before and after; regression is within 10% (or
   faster due to removing per-stage boxed futures).
+  - Measured on macOS 27.2.1 (Darwin 27.2.0 arm64), `rustc 1.99.0 (b940084d7 2026-09-28)`,
+    `cargo bench --bench operators -- "from_iter -> map -> filter -> collect \(1M\)"`:
+    - Baseline (`df6be47`, pre-ADR-006): `1.4355 ms` (`[1.4307 ms, 1.4406 ms]`)
+    - Trampoline before tuning (`b71ac3e`): `1.7265 ms` (`[1.7064 ms, 1.7502 ms]`, `+20.3%` vs baseline)
+    - Trampoline after tuning (`step_sync` loop extraction, `COOP_STEP_INTERVAL = 6`, boxed `Frame::guard`, in-place `PullFilter` downcast): `1.5234 ms` (`[1.5150 ms, 1.5333 ms]`, `+6.1%` vs baseline, within 10% G5 budget)
 
 ## Tasks
 
 - [x] T1 Core trampoline engine (`PlanNode`, `AnyChunk`, `StepOperator`, `PullDriver` with scoped async guards, centralized ADR-005 budget, `PullOperator` impl, and iterative drop) with unit tests
 - [x] T2 Single cutover of `Pipe<B>`, all internal pull operators, and direct `Pipe::into_driver()` terminals/drains; delete old recursive internal `PullOperator` impls; TDD red->green tests for G1, G2, G3 and nested timeout/concurrently guards (after: T1)
-- [ ] T3 Benchmark `from_iter -> map -> filter -> collect` over 1M elements against parent baseline, tune if regression exceeds 10%, and record figures in ADR-006 (after: T2)
+- [x] T3 Benchmark `from_iter -> map -> filter -> collect` over 1M elements against parent baseline, tune if regression exceeds 10%, and record figures in ADR-006 (after: T2)
 - [x] G1 `cargo test trampoline_deep_linear_10000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
 - [x] G2 `cargo test trampoline_deep_zip_and_chain_2000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
 - [x] G3 `cargo test trampoline_deep_flat_map_2000_on_256k_stack` passes on a 256 KiB thread in debug mode (after: T2)
