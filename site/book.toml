@@ -1,0 +1,12 @@
+[book]
+title = "lazyflow"
+src = "../docs/guide"
+
+[build]
+build-dir = "../tmp/site"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/hamidr/lazyflow"
+additional-css = ["theme/landing.css"]

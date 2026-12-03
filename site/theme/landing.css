@@ -1,0 +1,50 @@
+.hero {
+  margin: 2rem 0;
+}
+
+.hero-title {
+  margin-top: 0;
+}
+
+.hero-card {
+  border: 1px solid var(--table-border-color);
+  border-radius: 8px;
+  background: var(--quote-bg);
+  padding: 1rem 1.25rem;
+}
+
+.hero-card pre {
+  margin: 0.25rem 0 0.75rem;
+  overflow-x: auto;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  gap: 1rem;
+  margin: 1rem 0 2rem;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  border: 1px solid var(--table-border-color);
+  border-radius: 8px;
+  padding: 0.9rem 1rem;
+  color: var(--fg);
+  text-decoration: none;
+}
+
+.card:hover {
+  border-color: var(--links);
+}
+
+.card strong {
+  color: var(--links);
+}
+
+.card span {
+  font-size: 0.9em;
+  opacity: 0.85;
+}

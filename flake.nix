@@ -60,6 +60,7 @@
               rustToolchain
               pkgs.rust-analyzer
               pkgs.protobuf
+              pkgs.mdbook
             ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
               pkgs.apple-sdk_15
             ];

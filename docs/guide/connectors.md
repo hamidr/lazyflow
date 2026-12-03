@@ -29,7 +29,7 @@ net::tcp_server("0.0.0.0:8080".parse()?)
     .await?;
 ```
 
-A runnable version is in [`examples/tcp_server.rs`](../../examples/tcp_server.rs).
+A runnable version is in [`examples/tcp_server.rs`](https://github.com/hamidr/lazyflow/blob/main/examples/tcp_server.rs).
 
 ## Server-sent events (`lazyflow-http`)
 
