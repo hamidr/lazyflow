@@ -6,14 +6,14 @@ use std::sync::Arc;
 use crate::operator::Operator;
 use crate::pull::{
     PullAndThen, PullDrop, PullFilter, PullFlatMap, PullMap, PullPipe, PullScan, PullTake, PullTap,
-    PullTryFilterMap, PullTryMap,
+    PullTryFilterMap, PullTryMap, PullTryScan,
 };
 use crate::trampoline::{ExternalPullStep, PullDriver};
 
 use super::Pipe;
 use super::pull_ops::{
     PullChain, PullChunks, PullInterleave, PullIntersperse, PullSkipWhile, PullSlidingWindow,
-    PullTakeWhile,
+    PullTakeWhile, PullTrySkipWhile, PullTryTakeWhile,
 };
 
 impl<B: Send + 'static> Pipe<B> {
@@ -112,6 +112,31 @@ impl<B: Send + 'static> Pipe<B> {
             let state = init.clone();
             let f = Arc::clone(&f);
             Box::new(PullScan {
+                child: Some(child),
+                state,
+                f: move |s: &mut S, b: B| f(s, b),
+                _marker: PhantomData::<fn(B) -> C>,
+            })
+        })
+    }
+
+    /// Stateful fallible per-element transform (may change type).
+    ///
+    /// The first `Err` ends the pipe with that error: `f` is not called on any
+    /// later element, and results from earlier elements of the same chunk are
+    /// discarded with it.
+    pub fn try_scan<C: Send + 'static, S: Clone + Send + Sync + 'static>(
+        self,
+        init: S,
+        f: impl Fn(&mut S, B) -> Result<C, crate::pull::PipeError> + Send + Sync + 'static,
+    ) -> Pipe<C> {
+        type TryScanFn<S, B, C> =
+            Arc<dyn Fn(&mut S, B) -> Result<C, crate::pull::PipeError> + Send + Sync>;
+        let f: TryScanFn<S, B, C> = Arc::new(f);
+        Pipe::from_unary(self.plan, move |child| {
+            let state = init.clone();
+            let f = Arc::clone(&f);
+            Box::new(PullTryScan {
                 child: Some(child),
                 state,
                 f: move |s: &mut S, b: B| f(s, b),
@@ -306,12 +331,54 @@ impl<B: Send + 'static> Pipe<B> {
         })
     }
 
+    /// Take elements while a fallible predicate returns `Ok(true)`, then stop.
+    ///
+    /// The first `Err` ends the pipe with that error without invoking `f` on
+    /// further elements.
+    pub fn try_take_while(
+        self,
+        f: impl Fn(&B) -> Result<bool, crate::pull::PipeError> + Send + Sync + 'static,
+    ) -> Self {
+        type TryPred<B> = Arc<dyn Fn(&B) -> Result<bool, crate::pull::PipeError> + Send + Sync>;
+        let f: TryPred<B> = Arc::new(f);
+        Self::from_unary(self.plan, move |child| {
+            let f = Arc::clone(&f);
+            Box::new(PullTryTakeWhile {
+                child: Some(child),
+                f: move |b: &B| f(b),
+                done: false,
+                _marker: PhantomData::<fn(&B)>,
+            })
+        })
+    }
+
     /// Skip elements while predicate holds, then pass through.
     pub fn skip_while(self, f: impl Fn(&B) -> bool + Send + Sync + 'static) -> Self {
         let f: Arc<dyn Fn(&B) -> bool + Send + Sync> = Arc::new(f);
         Self::from_unary(self.plan, move |child| {
             let f = Arc::clone(&f);
             Box::new(PullSkipWhile {
+                child: Some(child),
+                f: move |b: &B| f(b),
+                skipping: true,
+                _marker: PhantomData::<fn(&B)>,
+            })
+        })
+    }
+
+    /// Skip elements while a fallible predicate returns `Ok(true)`, then pass through.
+    ///
+    /// The first `Err` ends the pipe with that error without invoking `f` on
+    /// further elements.
+    pub fn try_skip_while(
+        self,
+        f: impl Fn(&B) -> Result<bool, crate::pull::PipeError> + Send + Sync + 'static,
+    ) -> Self {
+        type TryPred<B> = Arc<dyn Fn(&B) -> Result<bool, crate::pull::PipeError> + Send + Sync>;
+        let f: TryPred<B> = Arc::new(f);
+        Self::from_unary(self.plan, move |child| {
+            let f = Arc::clone(&f);
+            Box::new(PullTrySkipWhile {
                 child: Some(child),
                 f: move |b: &B| f(b),
                 skipping: true,

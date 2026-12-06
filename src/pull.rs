@@ -807,6 +807,57 @@ impl<
     }
 }
 
+pub(crate) struct PullTryScan<A, B, S, F> {
+    pub(crate) child: Option<Box<dyn StepOperator>>,
+    pub(crate) state: S,
+    pub(crate) f: F,
+    pub(crate) _marker: PhantomData<fn(A) -> B>,
+}
+
+impl<
+    A: Send + 'static,
+    B: Send + 'static,
+    S: Send + 'static,
+    F: Fn(&mut S, A) -> Result<B, PipeError> + Send + 'static,
+> StepOperator for PullTryScan<A, B, S, F>
+{
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) => {
+                let items = unpack_chunk::<A>(chunk);
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match (self.f)(&mut self.state, item) {
+                        Ok(value) => out.push(value),
+                        Err(e) => return StepAction::Fail(e),
+                    }
+                }
+                StepAction::Emit(Some(pack_chunk(out)))
+            }
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
 pub(crate) struct PullPipe<A: Send + 'static, B: Send + 'static> {
     pub(crate) operator: Arc<dyn Operator<A, B> + Send + Sync>,
     pub(crate) child: Option<Box<dyn StepOperator>>,

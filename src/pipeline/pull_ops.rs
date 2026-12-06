@@ -1235,6 +1235,130 @@ impl<B: Send + 'static, F: Fn(&B) -> bool + Send + 'static> StepOperator for Pul
     }
 }
 
+pub(super) struct PullTryTakeWhile<B, F> {
+    pub(super) child: Option<Box<dyn StepOperator>>,
+    pub(super) f: F,
+    pub(super) done: bool,
+    pub(super) _marker: PhantomData<fn(&B)>,
+}
+
+impl<B: Send + 'static, F: Fn(&B) -> Result<bool, PipeError> + Send + 'static> StepOperator
+    for PullTryTakeWhile<B, F>
+{
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => {
+                if self.done {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::PullChild(0)
+                }
+            }
+            StepInput::Chunk(Some(chunk)) => {
+                let mut taken = Vec::new();
+                for item in unpack_chunk::<B>(chunk) {
+                    match (self.f)(&item) {
+                        Ok(true) => taken.push(item),
+                        Ok(false) => {
+                            self.done = true;
+                            break;
+                        }
+                        Err(e) => {
+                            self.done = true;
+                            return StepAction::Fail(e);
+                        }
+                    }
+                }
+                if taken.is_empty() {
+                    StepAction::Emit(None)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(taken)))
+                }
+            }
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
+pub(super) struct PullTrySkipWhile<B, F> {
+    pub(super) child: Option<Box<dyn StepOperator>>,
+    pub(super) f: F,
+    pub(super) skipping: bool,
+    pub(super) _marker: PhantomData<fn(&B)>,
+}
+
+impl<B: Send + 'static, F: Fn(&B) -> Result<bool, PipeError> + Send + 'static> StepOperator
+    for PullTrySkipWhile<B, F>
+{
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) => {
+                if !self.skipping {
+                    return StepAction::Emit(Some(chunk));
+                }
+                let mut rest = Vec::new();
+                for item in unpack_chunk::<B>(chunk) {
+                    if self.skipping {
+                        match (self.f)(&item) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                self.skipping = false;
+                                rest.push(item);
+                            }
+                            Err(e) => return StepAction::Fail(e),
+                        }
+                    } else {
+                        rest.push(item);
+                    }
+                }
+                if rest.is_empty() {
+                    StepAction::PullChild(0)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(rest)))
+                }
+            }
+            StepInput::Chunk(None) => StepAction::Emit(None),
+            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
 pub(super) struct PullChunks<B> {
     child: Option<Box<dyn StepOperator>>,
     size: usize,
