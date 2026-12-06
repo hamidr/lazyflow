@@ -121,6 +121,25 @@ impl<B: Send + 'static> Pipe<B> {
         Ok(())
     }
 
+    /// Reduce all elements to a single value with an async fallible function.
+    pub async fn eval_fold<
+        S: Send + 'static,
+        Fut: std::future::Future<Output = Result<S, PipeError>> + Send,
+    >(
+        self,
+        init: S,
+        mut f: impl FnMut(S, B) -> Fut + Send,
+    ) -> Result<S, PipeError> {
+        let mut root = self.into_driver();
+        let mut acc = init;
+        while let Some(chunk) = root.next_chunk().await? {
+            for item in chunk {
+                acc = f(acc, item).await?;
+            }
+        }
+        Ok(acc)
+    }
+
     /// Return the first element, or `None` if empty.
     pub async fn first(self) -> Result<Option<B>, PipeError> {
         let mut root = self.into_driver();

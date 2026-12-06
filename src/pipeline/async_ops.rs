@@ -10,7 +10,10 @@ use crate::task::OwnedTask;
 use crate::trampoline::{ExternalPullStep, PullDriver};
 
 use super::Pipe;
-use super::pull_ops::{PullEvalFilter, PullEvalMap, PullEvalTap};
+use super::pull_ops::{
+    PullEvalFilter, PullEvalFilterMap, PullEvalFlatMap, PullEvalMap, PullEvalScan,
+    PullEvalSkipWhile, PullEvalTakeWhile, PullEvalTap,
+};
 
 impl<B: Send + 'static> Pipe<B> {
     /// Async per-element transform (like `map` but with `Future`).
@@ -65,6 +68,103 @@ impl<B: Send + 'static> Pipe<B> {
                 f: Arc::clone(&f),
                 awaiting: false,
                 _marker: PhantomData::<fn(&B)>,
+            })
+        })
+    }
+
+    /// Async fused map + filter (may change type).
+    ///
+    /// `Ok(Some(c))` emits `c` and `Ok(None)` drops the element.
+    pub fn eval_filter_map<
+        C: Send + 'static,
+        Fut: Future<Output = Result<Option<C>, PipeError>> + Send + 'static,
+    >(
+        self,
+        f: impl Fn(B) -> Fut + Send + Sync + 'static,
+    ) -> Pipe<C> {
+        let f = Arc::new(f);
+        Pipe::from_unary(self.plan, move |child| {
+            Box::new(PullEvalFilterMap {
+                child: Some(child),
+                f: Arc::clone(&f),
+                awaiting: false,
+                _marker: PhantomData::<fn(B) -> C>,
+            })
+        })
+    }
+
+    /// Async per-element expansion into a sub-stream (may change type).
+    ///
+    /// Lazily invokes `f` for the next outer element only after the current
+    /// inner pipe finishes draining.
+    pub fn eval_flat_map<
+        C: Send + 'static,
+        Fut: Future<Output = Result<Pipe<C>, PipeError>> + Send + 'static,
+    >(
+        self,
+        f: impl Fn(B) -> Fut + Send + Sync + 'static,
+    ) -> Pipe<C> {
+        let f = Arc::new(f);
+        Pipe::from_unary(self.plan, move |child| {
+            Box::new(PullEvalFlatMap::<B, C, _>::new(child, Arc::clone(&f)))
+        })
+    }
+
+    /// Take elements while an async fallible predicate returns `Ok(true)`, then stop.
+    pub fn eval_take_while<Fut: Future<Output = Result<bool, PipeError>> + Send + 'static>(
+        self,
+        f: impl Fn(&B) -> Fut + Send + Sync + 'static,
+    ) -> Self {
+        let f = Arc::new(f);
+        Self::from_unary(self.plan, move |child| {
+            Box::new(PullEvalTakeWhile {
+                child: Some(child),
+                f: Arc::clone(&f),
+                done: false,
+                awaiting: false,
+                _marker: PhantomData::<fn(&B)>,
+            })
+        })
+    }
+
+    /// Skip elements while an async fallible predicate returns `Ok(true)`, then pass through.
+    pub fn eval_skip_while<Fut: Future<Output = Result<bool, PipeError>> + Send + 'static>(
+        self,
+        f: impl Fn(&B) -> Fut + Send + Sync + 'static,
+    ) -> Self {
+        let f = Arc::new(f);
+        Self::from_unary(self.plan, move |child| {
+            Box::new(PullEvalSkipWhile {
+                child: Some(child),
+                f: Arc::clone(&f),
+                skipping: true,
+                awaiting: false,
+                _marker: PhantomData::<fn(&B)>,
+            })
+        })
+    }
+
+    /// Stateful async fallible per-element transform (may change type).
+    ///
+    /// State is passed by value into each future and returned alongside the
+    /// emitted element as `Ok((next_state, out))`.
+    pub fn eval_scan<
+        C: Send + 'static,
+        S: Clone + Send + Sync + 'static,
+        Fut: Future<Output = Result<(S, C), PipeError>> + Send + 'static,
+    >(
+        self,
+        init: S,
+        f: impl Fn(S, B) -> Fut + Send + Sync + 'static,
+    ) -> Pipe<C> {
+        let f = Arc::new(f);
+        Pipe::from_unary(self.plan, move |child| {
+            Box::new(PullEvalScan {
+                child: Some(child),
+                state: Some(init.clone()),
+                f: Arc::clone(&f),
+                awaiting: false,
+                _marker: PhantomData::<fn(B) -> C>,
             })
         })
     }
