@@ -6,6 +6,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.14.5] - 2026-12-06
+
+### Added
+- **lazyflow**: `PipeError::custom`, `PipeError::downcast_ref`, and
+  `PipeError::downcast` helpers for wrapping and recovering typed errors in
+  `PipeError::Custom`.
+- **lazyflow**: sync fallible stage combinators `Pipe::try_scan`,
+  `Pipe::try_take_while`, and `Pipe::try_skip_while`, short-circuiting on the
+  first `Err(PipeError)` without invoking the closure on later elements.
+- **lazyflow**: sequential async fallible combinators `Pipe::eval_filter_map`,
+  per-item lazy `Pipe::eval_flat_map`, `Pipe::eval_take_while`,
+  `Pipe::eval_skip_while`, value-passing `Pipe::eval_scan`, and terminal
+  `Pipe::eval_fold`.
+
 ## [0.14.4] - 2026-12-01
 
 ### Changed
