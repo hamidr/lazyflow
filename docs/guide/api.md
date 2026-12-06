@@ -31,10 +31,11 @@ Every method below is on `Pipe<B>` unless noted. Full signatures are on
 | `try_map(f)` | Fallible map: the first `Err` ends the stream, discarding earlier results of the same chunk |
 | `try_filter_map(f)` | Fallible `and_then` via `Result<Option<_>>`: the first `Err` ends the stream, discarding earlier results of the same chunk |
 | `flat_map(f)` / `switch_map(f)` | One-to-many / latest-wins expansion |
-| `scan(init, f)` | Stateful transform |
+| `scan(init, f)` / `try_scan(init, f)` | Stateful / fallible stateful transform |
 | `tap(f)` / `inspect(f)` | Side-effect, pass through |
 | `take(n)` / `skip(n)` | First / drop N elements |
 | `take_while(p)` / `skip_while(p)` | Predicate-based slicing |
+| `try_take_while(p)` / `try_skip_while(p)` | Fallible predicate-based slicing |
 | `enumerate()` | `(index, element)` pairs |
 | `changes()` | Emit only when value changes (O(1) memory) |
 | `distinct()` / `distinct_by(key)` | Deduplicate via `HashSet` (unbounded memory) |
@@ -58,7 +59,10 @@ Every method below is on `Pipe<B>` unless noted. Full signatures are on
 
 | Method | Description |
 |--------|-------------|
-| `eval_map(f)` / `eval_filter(f)` / `eval_tap(f)` | Async per-element transform / filter / side-effect |
+| `eval_map(f)` / `eval_filter(f)` / `eval_filter_map(f)` / `eval_tap(f)` | Async per-element transform / filter / fused map+filter / side-effect |
+| `eval_flat_map(f)` | Lazy async per-element expansion into a sub-stream |
+| `eval_take_while(p)` / `eval_skip_while(p)` | Async fallible predicate-based slicing |
+| `eval_scan(init, f)` | Stateful async fallible transform (`(S, B) -> Result<(S, C), PipeError>`) |
 | `par_eval_map(n, f)` | Bounded parallel, ordered output; at most `n` results running or awaiting emission |
 | `par_eval_map_unordered(n, f)` | Bounded parallel, unordered output |
 | `pipe(operator)` | Custom `Operator<A, B>` |
@@ -97,15 +101,16 @@ Every method below is on `Pipe<B>` unless noted. Full signatures are on
 
 `PipeError` variants: `Io`, `Closed`, `RetryExhausted`, `Timeout`,
 `Panicked(msg)` (a spawned task panicked, so the pipe fails instead of ending
-short), and `Custom`. Fan-out branches and `concurrently` keep the source's
-variant.
+short), and `Custom` (construct with `PipeError::custom`, recover with
+`downcast_ref` / `downcast`). Fan-out branches and `concurrently` keep the
+source's variant.
 
 ## Terminals
 
 | Method | Description |
 |--------|-------------|
 | `collect().await?` | Collect into `Vec<B>` |
-| `fold(init, f).await?` | Reduce to single value |
+| `fold(init, f).await?` / `eval_fold(init, f).await?` | Sync / async fallible reduce to single value |
 | `reduce(f).await?` | Reduce without initial value |
 | `count().await?` | Count elements |
 | `for_each(f).await?` / `eval_for_each(f).await?` | Sync / async side-effect |
