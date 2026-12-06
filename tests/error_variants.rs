@@ -77,7 +77,7 @@ async fn a_background_failure_reaches_the_main_pipe_as_the_same_variant() {
     assert!(matches!(err, PipeError::Timeout), "{err:?}");
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Disk;
 impl std::fmt::Display for Disk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -85,6 +85,15 @@ impl std::fmt::Display for Disk {
     }
 }
 impl std::error::Error for Disk {}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OtherErr;
+impl std::fmt::Display for OtherErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("other")
+    }
+}
+impl std::error::Error for OtherErr {}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_custom_error_stays_reachable_through_source() {
@@ -103,4 +112,40 @@ async fn a_background_custom_error_stays_reachable_through_source() {
         cause = c.source();
     }
     assert!(found, "the original error is in the source chain: {err:?}");
+}
+
+#[test]
+fn pipe_error_custom_and_downcast_ref_match_concrete_type() {
+    let err = PipeError::custom(Disk);
+    assert_eq!(err.downcast_ref::<Disk>(), Some(&Disk));
+    assert_eq!(err.downcast_ref::<OtherErr>(), None);
+}
+
+#[test]
+fn pipe_error_downcast_ref_is_none_for_non_custom_variants() {
+    assert_eq!(PipeError::Closed.downcast_ref::<Disk>(), None);
+    assert_eq!(PipeError::Timeout.downcast_ref::<Disk>(), None);
+    assert_eq!(PipeError::RetryExhausted.downcast_ref::<Disk>(), None);
+    assert_eq!(
+        PipeError::Panicked("boom".into()).downcast_ref::<Disk>(),
+        None
+    );
+    let io_err = PipeError::Io(std::io::Error::other("io"));
+    assert!(io_err.downcast_ref::<std::io::Error>().is_none());
+}
+
+#[test]
+fn pipe_error_downcast_extracts_owned_error_on_match() {
+    let err = PipeError::custom(Disk);
+    assert_eq!(err.downcast::<Disk>().unwrap(), Disk);
+}
+
+#[test]
+fn pipe_error_downcast_returns_err_self_on_mismatch() {
+    let err = PipeError::custom(Disk);
+    let back = err.downcast::<OtherErr>().unwrap_err();
+    assert_eq!(back.downcast_ref::<Disk>(), Some(&Disk));
+
+    let closed = PipeError::Closed.downcast::<Disk>().unwrap_err();
+    assert!(matches!(closed, PipeError::Closed));
 }

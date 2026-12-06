@@ -41,6 +41,32 @@ pub enum PipeError {
     Custom(Box<dyn std::error::Error + Send + Sync>),
 }
 
+impl PipeError {
+    /// Wrap a typed error in [`PipeError::Custom`].
+    pub fn custom<E: std::error::Error + Send + Sync + 'static>(err: E) -> Self {
+        PipeError::Custom(Box::new(err))
+    }
+
+    /// Borrow the inner error if this is [`PipeError::Custom`] holding `E`.
+    pub fn downcast_ref<E: std::error::Error + 'static>(&self) -> Option<&E> {
+        match self {
+            PipeError::Custom(err) => err.downcast_ref::<E>(),
+            _ => None,
+        }
+    }
+
+    /// Extract the inner error if this is [`PipeError::Custom`] holding `E`.
+    pub fn downcast<E: std::error::Error + 'static>(self) -> Result<E, Self> {
+        match self {
+            PipeError::Custom(err) => match err.downcast::<E>() {
+                Ok(inner) => Ok(*inner),
+                Err(other) => Err(PipeError::Custom(other)),
+            },
+            other => Err(other),
+        }
+    }
+}
+
 impl std::fmt::Display for PipeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
