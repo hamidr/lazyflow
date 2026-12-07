@@ -1,7 +1,7 @@
 ---
 id: ADR-007
 title: Shared Operator Memory Budgets in Pull Pipelines
-status: accepted
+status: implementing
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Propagate an optional shared MemoryBudget through PlanNode so buffering operators charge and release heap bytes
@@ -210,3 +210,17 @@ if it runs at least one test.
   regressions in existing pipeline, trampoline, and cancellation suites.
 - **Static checks**: `scripts/gate.sh` (fmt, clippy, tests, rustdoc with all
   features) passes cleanly.
+
+## Tasks
+
+- [ ] T1 Add `src/budget.rs` (`MemoryExceeded`, `MemoryBudget`, `MemoryContext` with `.with_sizer`, `.with_vec_sizer`, `.with_pair_sizer`, `sizer_for`, `ChargeGuard`, `Charged<T>`, `ChargedChunk<B>`) and `PipeError::MemoryExceeded`
+- [ ] T2 Add `PlanNode::WithBudget` (outer-wins, `BuildTask::PopBudget`, `take_children`), `MaterializeCtx`, `Pipe::with_memory_budget`, `PullDriver` root budget, and propagate `ctx` through all 10 dynamic inner-pipe materialization sites (after: T1)
+- [ ] T3 Budget Phase 1 pull-only queue operators (`chunks`, `sliding_window`, `zip`, `interleave`, `flat_map`, `eval_flat_map`, `flatten`, `throttle`) with `ChargeGuard` / `Charged<T>` and RAII tests (after: T2)
+- [ ] T4 Budget Phase 1 accumulating/blocking operators (`collect`, `fold_collect` / `try_fold_collect`, `top_n`, `group_adjacent_by`, `fixpoint`) and promote `distinct` / `distinct_by` to fallible `StepOperator`s with RAII tests (after: T2)
+- [ ] T5 Budget Phase 2 channel-backed operators (`prefetch`, `merge`, `broadcast` / `broadcast_through` / `partition`, `chunks_timeout`, `debounce`, `switch_map`, `par_eval_map`, `par_eval_map_unordered`, `par_join`, `par_join_unbounded`) with `ChargedChunk<B>` and channel RAII tests (after: T2)
+- [ ] T6 Add concurrent shared-arena chaos tests (`memory_budget_concurrent`) and update public rustdoc / guide docs for memory budgets (after: T3, T4, T5)
+- [ ] G1 Phase 1 unit and RAII release: `cargo test memory_budget` runs at least one test and passes (after: T3, T4)
+- [ ] G2 Phase 2 channel-backed operators: `cargo test memory_budget_channels` runs at least one test and passes (after: T5)
+- [ ] G3 Concurrent shared arena and chaos check: `cargo test memory_budget_concurrent` runs at least one test and passes (after: T6)
+- [ ] G4 No-budget regression check: `cargo test --all-targets` passes cleanly (after: T6)
+- [ ] G5 Static checks and full CI gate: `scripts/gate.sh` passes cleanly (after: G1, G2, G3, G4)

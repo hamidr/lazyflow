@@ -1,0 +1,16 @@
+# Session: 2026-12-07-adr-007-memory-budgets
+
+Origin: [ADR-007](../ADR-007-operator-memory-budgets.md)
+
+- [ ] S1 pending p1 work required ADR-007 T1 Add src/budget.rs and PipeError::MemoryExceeded
+- [ ] S2 pending p1 work required ADR-007 T2 Add PlanNode::WithBudget, MaterializeCtx, PullDriver root budget, and inner-pipe propagation (after: S1)
+- [ ] S3 pending p1 work required ADR-007 T3 Budget Phase 1 pull-only queue operators with ChargeGuard and RAII tests (after: S2)
+- [ ] S4 pending p1 work required ADR-007 T4 Budget Phase 1 accumulating/blocking operators and promote distinct/distinct_by with RAII tests (after: S2)
+- [ ] S5 pending p1 work required ADR-007 T5 Budget Phase 2 channel-backed operators with ChargedChunk and channel RAII tests (after: S2)
+- [ ] S6 pending p1 work required ADR-007 T6 Add concurrent shared-arena chaos tests and public docs (after: S3, S4, S5)
+- [ ] S7 pending p1 gate required ADR-007 G1 Run cargo test memory_budget (after: S3, S4)
+- [ ] S8 pending p1 gate required ADR-007 G2 Run cargo test memory_budget_channels (after: S5)
+- [ ] S9 pending p1 gate required ADR-007 G3 Run cargo test memory_budget_concurrent (after: S6)
+- [ ] S10 pending p1 gate required ADR-007 G4 Run cargo test --all-targets (after: S6)
+- [ ] S11 pending p1 gate required ADR-007 G5 Run scripts/gate.sh (after: S7, S8, S9, S10)
+- [ ] S12 pending p1 status required ADR-007 implemented Set ADR-007 status to implemented after review and gates pass (after: S11)
