@@ -94,9 +94,13 @@ impl<B: Send + 'static> Pipe<B> {
         f: impl Fn(B) -> Pipe<C> + Send + Sync + 'static,
     ) -> Pipe<C> {
         let f = Arc::new(f);
-        Pipe::from_unary(self.plan, move |child| {
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
             let f = Arc::clone(&f);
-            Box::new(PullFlatMap::<B, C, _>::new(child, move |b| f(b)))
+            Box::new(PullFlatMap::<B, C, _>::new(
+                child,
+                move |b| f(b),
+                mctx.budget_cloned(),
+            ))
         })
     }
 
@@ -194,11 +198,12 @@ impl<B: Send + 'static> Pipe<B> {
         f: impl Fn(B) -> Pipe<C> + Send + Sync + 'static,
     ) -> Pipe<C> {
         let f = Arc::new(f);
-        Pipe::from_unary(self.plan, move |child| {
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
             let (out_tx, out_rx) =
                 tokio::sync::mpsc::channel::<Result<Vec<C>, crate::pull::PipeError>>(2);
             let mut outer = PullDriver::<B>::new(child);
             let f = Arc::clone(&f);
+            let budget = mctx.budget_cloned();
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -218,9 +223,11 @@ impl<B: Send + 'static> Pipe<B> {
                                     }
                                     let inner = f(item);
                                     let tx = out_tx.clone();
+                                    let inner_budget = budget.clone();
                                     let h = tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
-                                            let mut driver = inner.into_driver();
+                                            let mut driver =
+                                                inner.into_driver_with_budget(inner_budget);
                                             super::concurrency::drain_to_channel(&mut driver, &tx)
                                                 .await;
                                         })

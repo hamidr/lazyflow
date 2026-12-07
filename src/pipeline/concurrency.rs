@@ -264,10 +264,11 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
     /// ```
     pub fn par_join(self, max_open: usize) -> Pipe<B> {
         let max_open = max_open.max(1);
-        Pipe::from_unary(self.plan, move |child| {
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
             let (out_tx, out_rx) =
                 tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(max_open);
             let mut outer = PullDriver::<Pipe<B>>::new(child);
+            let budget = mctx.budget_cloned();
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -287,9 +288,11 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                                         Err(_) => return,
                                     };
                                     let tx = out_tx.clone();
+                                    let inner_budget = budget.clone();
                                     tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
-                                            let mut driver = pipe.into_driver();
+                                            let mut driver =
+                                                pipe.into_driver_with_budget(inner_budget);
                                             drain_to_channel(&mut driver, &tx).await;
                                         })
                                         .await;
@@ -323,9 +326,10 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
     ///
     /// Mirrors FS2's `parJoinUnbounded`.
     pub fn par_join_unbounded(self) -> Pipe<B> {
-        Pipe::from_unary(self.plan, move |child| {
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
             let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(16);
             let mut outer = PullDriver::<Pipe<B>>::new(child);
+            let budget = mctx.budget_cloned();
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -339,9 +343,11 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                             Ok(Some(pipes)) => {
                                 for pipe in pipes {
                                     let tx = out_tx.clone();
+                                    let inner_budget = budget.clone();
                                     tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
-                                            let mut inner = pipe.into_driver();
+                                            let mut inner =
+                                                pipe.into_driver_with_budget(inner_budget);
                                             drain_to_channel(&mut inner, &tx).await;
                                         })
                                         .await;

@@ -115,7 +115,7 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static> Pipe<B> {
         S: BuildHasher + Default + Send + 'static,
     {
         let step: Step<B> = Arc::new(step);
-        Self::from_unary(self.plan, move |seed| {
+        Self::from_unary_with_ctx(self.plan, move |seed, mctx| {
             Box::new(PullFixpoint {
                 current: Some(seed),
                 step: Arc::clone(&step),
@@ -124,6 +124,7 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static> Pipe<B> {
                 seen: HashSet::<B, S>::default(),
                 newest: None,
                 found: Vec::new(),
+                budget: mctx.budget_cloned(),
             })
         })
     }
@@ -137,6 +138,7 @@ struct PullFixpoint<B: Send + 'static, S> {
     seen: HashSet<B, S>,
     newest: Option<Arc<Segment<B>>>,
     found: Vec<B>,
+    budget: Option<Arc<crate::budget::MemoryContext>>,
 }
 
 impl<B: Clone + Eq + Hash + Send + Sync + 'static, S: BuildHasher> PullFixpoint<B, S> {
@@ -154,7 +156,7 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static, S: BuildHasher> PullFixpoint<
             number: self.rounds_run,
             newest,
         };
-        Some((self.step)(round).into_step())
+        Some((self.step)(round).into_step_with_budget(self.budget.clone()))
     }
 }
 

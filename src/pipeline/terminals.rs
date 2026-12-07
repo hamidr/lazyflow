@@ -174,7 +174,9 @@ impl<B: Clone + Send + Sync + 'static> Pipe<Vec<B>> {
 impl<B: Send + 'static> Pipe<Pipe<B>> {
     /// Flatten nested pipes: each inner pipe is drained sequentially.
     pub fn flatten(self) -> Pipe<B> {
-        Pipe::from_unary(self.plan, |outer| Box::new(PullFlatten::<B>::new(outer)))
+        Pipe::from_unary_with_ctx(self.plan, |outer, mctx| {
+            Box::new(PullFlatten::<B>::new(outer, mctx.budget_cloned()))
+        })
     }
 }
 

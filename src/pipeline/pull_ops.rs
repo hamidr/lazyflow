@@ -6,6 +6,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::budget::MemoryContext;
 use crate::pull::PipeError;
 use crate::trampoline::{
     AnyChunk, PlanNode, PullDriver, StepAction, StepGuard, StepInput, StepOperator, drop_operator,
@@ -40,6 +41,7 @@ pub(super) enum BracketState<B: Send + 'static, R: Send + Sync + 'static> {
 
 pub(super) struct PullBracket<B: Send + 'static, R: Send + Sync + 'static> {
     pub(super) state: BracketState<B, R>,
+    pub(super) budget: Option<Arc<MemoryContext>>,
 }
 
 impl<B: Send + 'static, R: Send + Sync + 'static> PullBracket<B, R> {
@@ -104,7 +106,8 @@ impl<B: Send + 'static, R: Send + Sync + 'static> StepOperator for PullBracket<B
                     let resource = *chunk
                         .downcast::<Arc<R>>()
                         .expect("bracket resource type mismatch");
-                    let inner = use_resource(Arc::clone(&resource)).into_step();
+                    let inner = use_resource(Arc::clone(&resource))
+                        .into_step_with_budget(self.budget.clone());
                     self.state = BracketState::Active {
                         inner: Some(inner),
                         resource,
@@ -404,15 +407,17 @@ pub(super) struct PullFlatten<B: Send + 'static> {
     inner: Option<Box<dyn StepOperator>>,
     pending: VecDeque<Pipe<B>>,
     waiting: FlattenWait,
+    budget: Option<Arc<MemoryContext>>,
 }
 
 impl<B: Send + 'static> PullFlatten<B> {
-    pub(super) fn new(outer: Box<dyn StepOperator>) -> Self {
+    pub(super) fn new(outer: Box<dyn StepOperator>, budget: Option<Arc<MemoryContext>>) -> Self {
         Self {
             outer: Some(outer),
             inner: None,
             pending: VecDeque::new(),
             waiting: FlattenWait::Idle,
+            budget,
         }
     }
 
@@ -423,7 +428,7 @@ impl<B: Send + 'static> PullFlatten<B> {
         }
         if let Some(pipe) = self.pending.pop_front() {
             self.waiting = FlattenWait::Inner;
-            return StepAction::PushSub(pipe.into_step());
+            return StepAction::PushSub(pipe.into_step_with_budget(self.budget.clone()));
         }
         self.waiting = FlattenWait::Outer;
         StepAction::PullChild(0)
@@ -1687,17 +1692,23 @@ pub(super) struct PullEvalFlatMap<A: Send + 'static, B: Send + 'static, F> {
     current_sub: Option<Box<dyn StepOperator>>,
     pending: VecDeque<A>,
     waiting: EvalFlatMapWait,
+    budget: Option<Arc<MemoryContext>>,
     _marker: PhantomData<fn() -> B>,
 }
 
 impl<A: Send + 'static, B: Send + 'static, F> PullEvalFlatMap<A, B, F> {
-    pub(super) fn new(child: Box<dyn StepOperator>, f: Arc<F>) -> Self {
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        f: Arc<F>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
         Self {
             child: Some(child),
             f,
             current_sub: None,
             pending: VecDeque::new(),
             waiting: EvalFlatMapWait::Idle,
+            budget,
             _marker: PhantomData,
         }
     }
@@ -1749,7 +1760,7 @@ where
                         .downcast::<Pipe<B>>()
                         .expect("eval_flat_map inner pipe type mismatch");
                     self.waiting = EvalFlatMapWait::Sub;
-                    StepAction::PushSub(pipe.into_step())
+                    StepAction::PushSub(pipe.into_step_with_budget(self.budget.clone()))
                 }
                 EvalFlatMapWait::Sub | EvalFlatMapWait::Idle => unreachable!(),
             },
@@ -2028,6 +2039,7 @@ pub(super) struct PullHandleError<B: Send + 'static> {
     pub(super) handler: Box<dyn Fn(PipeError) -> Pipe<B> + Send>,
     pub(super) fallback: Option<Box<dyn StepOperator>>,
     pub(super) in_fallback: bool,
+    pub(super) budget: Option<Arc<MemoryContext>>,
 }
 
 impl<B: Send + 'static> StepOperator for PullHandleError<B> {
@@ -2056,7 +2068,7 @@ impl<B: Send + 'static> StepOperator for PullHandleError<B> {
                     if let Some(c) = self.child.take() {
                         drop_operator(c);
                     }
-                    let fb = (self.handler)(e).into_step();
+                    let fb = (self.handler)(e).into_step_with_budget(self.budget.clone());
                     StepAction::PushSub(fb)
                 }
             }
@@ -2088,6 +2100,7 @@ pub(super) struct PullRetry<B: Send + 'static> {
     pub(super) current: Option<Box<dyn StepOperator>>,
     pub(super) remaining: usize,
     pub(super) done: bool,
+    pub(super) budget: Option<Arc<MemoryContext>>,
 }
 
 impl<B: Send + 'static> StepOperator for PullRetry<B> {
@@ -2105,7 +2118,7 @@ impl<B: Send + 'static> StepOperator for PullRetry<B> {
                     return StepAction::Fail(PipeError::RetryExhausted);
                 }
                 self.remaining -= 1;
-                StepAction::PushSub((self.factory)().into_step())
+                StepAction::PushSub((self.factory)().into_step_with_budget(self.budget.clone()))
             }
             StepInput::SubChunk(chunk, cur) => {
                 self.current = Some(cur);
@@ -2118,7 +2131,7 @@ impl<B: Send + 'static> StepOperator for PullRetry<B> {
             StepInput::Error(e) => {
                 if self.remaining > 0 {
                     self.remaining -= 1;
-                    StepAction::PushSub((self.factory)().into_step())
+                    StepAction::PushSub((self.factory)().into_step_with_budget(self.budget.clone()))
                 } else {
                     self.done = true;
                     StepAction::Fail(e)

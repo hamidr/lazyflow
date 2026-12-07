@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
+use crate::budget::MemoryContext;
 use crate::panic::SharedError;
 use crate::pull::{ChunkFut, PipeError, PullOperator};
 
@@ -29,14 +30,37 @@ pub(crate) fn unpack_chunk<T: Send + 'static>(chunk: AnyChunk) -> Vec<T> {
         .expect("trampoline chunk type mismatch")
 }
 
-pub(crate) type LeafFactory = Box<dyn Fn() -> Box<dyn StepOperator> + Send + Sync>;
+/// Context passed top-down during `PlanNode` materialization.
+pub(crate) struct MaterializeCtx<'a> {
+    pub(crate) budget: Option<&'a Arc<MemoryContext>>,
+}
+
+impl<'a> MaterializeCtx<'a> {
+    pub(crate) fn empty() -> Self {
+        Self { budget: None }
+    }
+
+    pub(crate) fn budget_cloned(&self) -> Option<Arc<MemoryContext>> {
+        self.budget.cloned()
+    }
+}
+
+pub(crate) type LeafFactory =
+    Box<dyn Fn(&MaterializeCtx<'_>) -> Box<dyn StepOperator> + Send + Sync>;
 pub(crate) type UnaryFactory =
-    Box<dyn Fn(Box<dyn StepOperator>) -> Box<dyn StepOperator> + Send + Sync>;
+    Box<dyn Fn(Box<dyn StepOperator>, &MaterializeCtx<'_>) -> Box<dyn StepOperator> + Send + Sync>;
 pub(crate) type BinaryFactory = Box<
-    dyn Fn(Box<dyn StepOperator>, Box<dyn StepOperator>) -> Box<dyn StepOperator> + Send + Sync,
+    dyn Fn(
+            Box<dyn StepOperator>,
+            Box<dyn StepOperator>,
+            &MaterializeCtx<'_>,
+        ) -> Box<dyn StepOperator>
+        + Send
+        + Sync,
 >;
-pub(crate) type NaryFactory =
-    Box<dyn Fn(Vec<Box<dyn StepOperator>>) -> Box<dyn StepOperator> + Send + Sync>;
+pub(crate) type NaryFactory = Box<
+    dyn Fn(Vec<Box<dyn StepOperator>>, &MaterializeCtx<'_>) -> Box<dyn StepOperator> + Send + Sync,
+>;
 
 /// Reference-counted blueprint graph node with iterative drop and materialization.
 pub(crate) enum PlanNode {
@@ -54,6 +78,10 @@ pub(crate) enum PlanNode {
         inputs: Vec<Arc<PlanNode>>,
         build: NaryFactory,
     },
+    WithBudget {
+        upstream: Option<Arc<PlanNode>>,
+        ctx: Arc<MemoryContext>,
+    },
 }
 
 enum BuildTask<'a> {
@@ -61,18 +89,29 @@ enum BuildTask<'a> {
     AssembleUnary(&'a UnaryFactory),
     AssembleBinary(&'a BinaryFactory),
     AssembleNary(&'a NaryFactory, usize),
+    PopBudget,
+}
+
+fn current_ctx(budget_stack: &[Arc<MemoryContext>]) -> MaterializeCtx<'_> {
+    match budget_stack.last() {
+        Some(ctx) => MaterializeCtx { budget: Some(ctx) },
+        None => MaterializeCtx::empty(),
+    }
 }
 
 impl PlanNode {
     pub(crate) fn leaf(
-        build: impl Fn() -> Box<dyn StepOperator> + Send + Sync + 'static,
+        build: impl Fn(&MaterializeCtx<'_>) -> Box<dyn StepOperator> + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self::Leaf(Box::new(build)))
     }
 
     pub(crate) fn unary(
         upstream: Arc<Self>,
-        build: impl Fn(Box<dyn StepOperator>) -> Box<dyn StepOperator> + Send + Sync + 'static,
+        build: impl Fn(Box<dyn StepOperator>, &MaterializeCtx<'_>) -> Box<dyn StepOperator>
+        + Send
+        + Sync
+        + 'static,
     ) -> Arc<Self> {
         Arc::new(Self::Unary {
             upstream: Some(upstream),
@@ -83,7 +122,11 @@ impl PlanNode {
     pub(crate) fn binary(
         left: Arc<Self>,
         right: Arc<Self>,
-        build: impl Fn(Box<dyn StepOperator>, Box<dyn StepOperator>) -> Box<dyn StepOperator>
+        build: impl Fn(
+            Box<dyn StepOperator>,
+            Box<dyn StepOperator>,
+            &MaterializeCtx<'_>,
+        ) -> Box<dyn StepOperator>
         + Send
         + Sync
         + 'static,
@@ -97,7 +140,10 @@ impl PlanNode {
 
     pub(crate) fn nary(
         inputs: Vec<Arc<Self>>,
-        build: impl Fn(Vec<Box<dyn StepOperator>>) -> Box<dyn StepOperator> + Send + Sync + 'static,
+        build: impl Fn(Vec<Box<dyn StepOperator>>, &MaterializeCtx<'_>) -> Box<dyn StepOperator>
+        + Send
+        + Sync
+        + 'static,
     ) -> Arc<Self> {
         Arc::new(Self::Nary {
             inputs,
@@ -105,10 +151,24 @@ impl PlanNode {
         })
     }
 
+    pub(crate) fn with_budget(upstream: Arc<Self>, ctx: Arc<MemoryContext>) -> Arc<Self> {
+        Arc::new(Self::WithBudget {
+            upstream: Some(upstream),
+            ctx,
+        })
+    }
+
+    pub(crate) fn root_budget(root: &Arc<Self>) -> Option<Arc<MemoryContext>> {
+        match root.as_ref() {
+            Self::WithBudget { ctx, .. } => Some(Arc::clone(ctx)),
+            _ => None,
+        }
+    }
+
     fn take_children(&mut self, out: &mut Vec<Arc<PlanNode>>) {
         match self {
             Self::Leaf(_) => {}
-            Self::Unary { upstream, .. } => {
+            Self::Unary { upstream, .. } | Self::WithBudget { upstream, .. } => {
                 if let Some(u) = upstream.take() {
                     out.push(u);
                 }
@@ -128,25 +188,44 @@ impl PlanNode {
     }
 
     pub(crate) fn materialize(root: &Arc<Self>) -> Box<dyn StepOperator> {
+        Self::materialize_with(root, None)
+    }
+
+    pub(crate) fn materialize_with(
+        root: &Arc<Self>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Box<dyn StepOperator> {
         let mut tasks = vec![BuildTask::Visit(root.as_ref())];
         let mut built: Vec<Box<dyn StepOperator>> = Vec::new();
+        let mut budget_stack: Vec<Arc<MemoryContext>> = Vec::new();
+        if let Some(ctx) = budget {
+            budget_stack.push(ctx);
+        }
 
         while let Some(task) = tasks.pop() {
             match task {
-                BuildTask::Visit(node) => push_visit_tasks(node, &mut tasks, &mut built),
+                BuildTask::Visit(node) => {
+                    push_visit_tasks(node, &mut tasks, &mut built, &mut budget_stack);
+                }
                 BuildTask::AssembleUnary(build) => {
                     let child = built.pop().expect("unary child");
-                    built.push(build(child));
+                    let mctx = current_ctx(&budget_stack);
+                    built.push(build(child, &mctx));
                 }
                 BuildTask::AssembleBinary(build) => {
                     let right = built.pop().expect("binary right");
                     let left = built.pop().expect("binary left");
-                    built.push(build(left, right));
+                    let mctx = current_ctx(&budget_stack);
+                    built.push(build(left, right, &mctx));
                 }
                 BuildTask::AssembleNary(build, count) => {
                     let start = built.len() - count;
                     let children: Vec<_> = built.drain(start..).collect();
-                    built.push(build(children));
+                    let mctx = current_ctx(&budget_stack);
+                    built.push(build(children, &mctx));
+                }
+                BuildTask::PopBudget => {
+                    budget_stack.pop().expect("budget stack underflow");
                 }
             }
         }
@@ -159,9 +238,13 @@ fn push_visit_tasks<'a>(
     node: &'a PlanNode,
     tasks: &mut Vec<BuildTask<'a>>,
     built: &mut Vec<Box<dyn StepOperator>>,
+    budget_stack: &mut Vec<Arc<MemoryContext>>,
 ) {
     match node {
-        PlanNode::Leaf(build) => built.push(build()),
+        PlanNode::Leaf(build) => {
+            let mctx = current_ctx(budget_stack);
+            built.push(build(&mctx));
+        }
         PlanNode::Unary { upstream, build } => {
             tasks.push(BuildTask::AssembleUnary(build));
             tasks.push(BuildTask::Visit(upstream.as_ref().expect("unary upstream")));
@@ -176,6 +259,15 @@ fn push_visit_tasks<'a>(
             for input in inputs.iter().rev() {
                 tasks.push(BuildTask::Visit(input.as_ref()));
             }
+        }
+        PlanNode::WithBudget { upstream, ctx } => {
+            if budget_stack.is_empty() {
+                budget_stack.push(Arc::clone(ctx));
+                tasks.push(BuildTask::PopBudget);
+            }
+            tasks.push(BuildTask::Visit(
+                upstream.as_ref().expect("with_budget upstream"),
+            ));
         }
     }
 }
@@ -431,6 +523,7 @@ async fn await_with_guards(guards: ActiveGuards, fut: StepFuture) -> AwaitOutcom
 pub(crate) struct PullDriver<B: Send + 'static> {
     stack: Vec<Frame>,
     active_guards: usize,
+    budget: Option<Arc<MemoryContext>>,
     done: bool,
     _marker: PhantomData<fn() -> B>,
 }
@@ -454,13 +547,30 @@ impl<B: Send + 'static> PullDriver<B> {
         Self {
             stack,
             active_guards: 0,
+            budget: None,
             done: false,
             _marker: PhantomData,
         }
     }
 
     pub(crate) fn from_plan(plan: &Arc<PlanNode>) -> Self {
-        Self::new(PlanNode::materialize(plan))
+        Self::from_plan_with_budget(plan, None)
+    }
+
+    pub(crate) fn from_plan_with_budget(
+        plan: &Arc<PlanNode>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let effective_budget = budget.or_else(|| PlanNode::root_budget(plan));
+        let root = PlanNode::materialize_with(plan, effective_budget.clone());
+        let mut driver = Self::new(root);
+        driver.budget = effective_budget;
+        driver
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn budget(&self) -> Option<&Arc<MemoryContext>> {
+        self.budget.as_ref()
     }
 
     fn check_sync_guards(&self) -> Option<(usize, PipeError)> {
@@ -1061,9 +1171,9 @@ mod tests {
                     .unwrap();
                 rt.block_on(async {
                     let mut node =
-                        PlanNode::leaf(|| Box::new(VecChunksOp::new(vec![vec![1i64, 2, 3]])));
+                        PlanNode::leaf(|_| Box::new(VecChunksOp::new(vec![vec![1i64, 2, 3]])));
                     for _ in 0..10_000 {
-                        node = PlanNode::unary(node, |child| {
+                        node = PlanNode::unary(node, |child, _| {
                             Box::new(AddOneOp { child: Some(child) })
                         });
                     }
@@ -1085,11 +1195,11 @@ mod tests {
 
     #[tokio::test]
     async fn plan_node_binary_and_nary_materialization() {
-        let a = PlanNode::leaf(|| Box::new(VecChunksOp::new(vec![vec![1i64, 2]])));
-        let b = PlanNode::leaf(|| Box::new(VecChunksOp::new(vec![vec![3i64, 4]])));
-        let c = PlanNode::leaf(|| Box::new(VecChunksOp::new(vec![vec![5i64]])));
+        let a = PlanNode::leaf(|_| Box::new(VecChunksOp::new(vec![vec![1i64, 2]])));
+        let b = PlanNode::leaf(|_| Box::new(VecChunksOp::new(vec![vec![3i64, 4]])));
+        let c = PlanNode::leaf(|_| Box::new(VecChunksOp::new(vec![vec![5i64]])));
 
-        let bin = PlanNode::binary(Arc::clone(&a), Arc::clone(&b), |l, r| {
+        let bin = PlanNode::binary(Arc::clone(&a), Arc::clone(&b), |l, r, _| {
             Box::new(ConcatOp {
                 children: vec![Some(l), Some(r)],
                 idx: 0,
@@ -1100,7 +1210,7 @@ mod tests {
         assert_eq!(drv.next_chunk().await.unwrap(), Some(vec![3, 4]));
         assert_eq!(drv.next_chunk().await.unwrap(), None);
 
-        let nary = PlanNode::nary(vec![a, b, c], |children| {
+        let nary = PlanNode::nary(vec![a, b, c], |children, _| {
             Box::new(ConcatOp {
                 children: children.into_iter().map(Some).collect(),
                 idx: 0,
@@ -1612,5 +1722,213 @@ mod tests {
         assert_eq!(drv.next_chunk().await.unwrap(), Some(vec![99]));
         assert_eq!(drv.next_chunk().await.unwrap(), None);
         assert_eq!(*log.lock().unwrap(), vec!["inner_leaf", "inner_timeout"]);
+    }
+
+    struct DummyBudget;
+
+    impl crate::budget::MemoryBudget for DummyBudget {
+        fn charge(&self, _bytes: usize) -> Result<(), crate::budget::MemoryExceeded> {
+            Ok(())
+        }
+
+        fn release(&self, _bytes: usize) {}
+    }
+
+    fn make_ctx() -> Arc<crate::budget::MemoryContext> {
+        Arc::new(crate::budget::MemoryContext::new(Arc::new(DummyBudget)))
+    }
+
+    #[test]
+    fn plan_node_with_budget_propagates_to_all_factories_and_driver() {
+        let ctx = make_ctx();
+        let seen = Arc::new(Mutex::new(Vec::<(&'static str, bool)>::new()));
+
+        let s1 = Arc::clone(&seen);
+        let c1 = Arc::clone(&ctx);
+        let leaf_a = PlanNode::leaf(move |mctx| {
+            s1.lock()
+                .unwrap()
+                .push(("leaf_a", mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &c1))));
+            Box::new(VecChunksOp::new(vec![vec![1i64]]))
+        });
+
+        let s2 = Arc::clone(&seen);
+        let c2 = Arc::clone(&ctx);
+        let unary = PlanNode::unary(leaf_a, move |child, mctx| {
+            s2.lock()
+                .unwrap()
+                .push(("unary", mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &c2))));
+            Box::new(AddOneOp { child: Some(child) })
+        });
+
+        let s3 = Arc::clone(&seen);
+        let c3 = Arc::clone(&ctx);
+        let leaf_b = PlanNode::leaf(move |mctx| {
+            s3.lock()
+                .unwrap()
+                .push(("leaf_b", mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &c3))));
+            Box::new(VecChunksOp::new(vec![vec![2i64]]))
+        });
+
+        let s4 = Arc::clone(&seen);
+        let c4 = Arc::clone(&ctx);
+        let bin = PlanNode::binary(unary, leaf_b, move |l, r, mctx| {
+            s4.lock()
+                .unwrap()
+                .push(("binary", mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &c4))));
+            Box::new(ConcatOp {
+                children: vec![Some(l), Some(r)],
+                idx: 0,
+            })
+        });
+
+        let s5 = Arc::clone(&seen);
+        let c5 = Arc::clone(&ctx);
+        let nary = PlanNode::nary(vec![bin], move |children, mctx| {
+            s5.lock()
+                .unwrap()
+                .push(("nary", mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &c5))));
+            Box::new(ConcatOp {
+                children: children.into_iter().map(Some).collect(),
+                idx: 0,
+            })
+        });
+
+        let root = PlanNode::with_budget(nary, Arc::clone(&ctx));
+        assert!(
+            PlanNode::root_budget(&root).is_some_and(|b| Arc::ptr_eq(&b, &ctx)),
+            "root_budget should return the attached MemoryContext"
+        );
+
+        let drv = PullDriver::<i64>::from_plan(&root);
+        assert!(
+            drv.budget().is_some_and(|b| Arc::ptr_eq(b, &ctx)),
+            "PullDriver::budget should carry the root MemoryContext"
+        );
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 5);
+        for (name, matched) in recorded.iter() {
+            assert!(*matched, "factory {name} did not receive the outer budget");
+        }
+    }
+
+    #[test]
+    fn plan_node_outer_budget_wins_over_inner() {
+        let outer = make_ctx();
+        let inner = make_ctx();
+        let seen = Arc::new(Mutex::new(None::<Arc<crate::budget::MemoryContext>>));
+
+        let s = Arc::clone(&seen);
+        let leaf = PlanNode::leaf(move |mctx| {
+            *s.lock().unwrap() = mctx.budget_cloned();
+            Box::new(VecChunksOp::new(vec![vec![1i64]]))
+        });
+        let inner_node = PlanNode::with_budget(leaf, Arc::clone(&inner));
+        let outer_node = PlanNode::with_budget(inner_node, Arc::clone(&outer));
+
+        let drv = PullDriver::<i64>::from_plan(&outer_node);
+        assert!(drv.budget().is_some_and(|b| Arc::ptr_eq(b, &outer)));
+        let leaf_ctx = seen.lock().unwrap().clone().expect("leaf saw budget");
+        assert!(Arc::ptr_eq(&leaf_ctx, &outer));
+        assert!(!Arc::ptr_eq(&leaf_ctx, &inner));
+
+        let s2 = Arc::clone(&seen);
+        *s2.lock().unwrap() = None;
+        let leaf2 = PlanNode::leaf(move |mctx| {
+            *s2.lock().unwrap() = mctx.budget_cloned();
+            Box::new(VecChunksOp::new(vec![vec![1i64]]))
+        });
+        let inner_only = PlanNode::with_budget(leaf2, Arc::clone(&inner));
+        let drv2 = PullDriver::<i64>::from_plan_with_budget(&inner_only, Some(Arc::clone(&outer)));
+        assert!(drv2.budget().is_some_and(|b| Arc::ptr_eq(b, &outer)));
+        let leaf2_ctx = seen.lock().unwrap().clone().expect("leaf2 saw budget");
+        assert!(Arc::ptr_eq(&leaf2_ctx, &outer));
+    }
+
+    #[test]
+    fn plan_node_with_budget_does_not_leak_across_binary_or_nary_siblings() {
+        let left_ctx = make_ctx();
+        let right_seen = Arc::new(Mutex::new(None::<Arc<crate::budget::MemoryContext>>));
+        let bin_seen = Arc::new(Mutex::new(None::<Arc<crate::budget::MemoryContext>>));
+
+        let left_leaf = PlanNode::leaf(|_| Box::new(VecChunksOp::new(vec![vec![1i64]])));
+        let left_budgeted = PlanNode::with_budget(left_leaf, Arc::clone(&left_ctx));
+
+        let rs = Arc::clone(&right_seen);
+        let right_leaf = PlanNode::leaf(move |mctx| {
+            *rs.lock().unwrap() = mctx.budget_cloned();
+            Box::new(VecChunksOp::new(vec![vec![2i64]]))
+        });
+
+        let bs = Arc::clone(&bin_seen);
+        let bin = PlanNode::binary(left_budgeted, right_leaf, move |l, r, mctx| {
+            *bs.lock().unwrap() = mctx.budget_cloned();
+            Box::new(ConcatOp {
+                children: vec![Some(l), Some(r)],
+                idx: 0,
+            })
+        });
+
+        let _ = PlanNode::materialize(&bin);
+        assert!(
+            right_seen.lock().unwrap().is_none(),
+            "left WithBudget leaked into right binary sibling"
+        );
+        assert!(
+            bin_seen.lock().unwrap().is_none(),
+            "left WithBudget leaked into binary parent"
+        );
+
+        let n0_ctx = make_ctx();
+        let n1_seen = Arc::new(Mutex::new(None::<Arc<crate::budget::MemoryContext>>));
+        let nary_seen = Arc::new(Mutex::new(None::<Arc<crate::budget::MemoryContext>>));
+
+        let n0 = PlanNode::with_budget(
+            PlanNode::leaf(|_| Box::new(VecChunksOp::new(vec![vec![1i64]]))),
+            n0_ctx,
+        );
+        let n1s = Arc::clone(&n1_seen);
+        let n1 = PlanNode::leaf(move |mctx| {
+            *n1s.lock().unwrap() = mctx.budget_cloned();
+            Box::new(VecChunksOp::new(vec![vec![2i64]]))
+        });
+        let ns = Arc::clone(&nary_seen);
+        let nary = PlanNode::nary(vec![n0, n1], move |children, mctx| {
+            *ns.lock().unwrap() = mctx.budget_cloned();
+            Box::new(ConcatOp {
+                children: children.into_iter().map(Some).collect(),
+                idx: 0,
+            })
+        });
+
+        let _ = PlanNode::materialize(&nary);
+        assert!(
+            n1_seen.lock().unwrap().is_none(),
+            "first Nary branch WithBudget leaked into sibling"
+        );
+        assert!(
+            nary_seen.lock().unwrap().is_none(),
+            "first Nary branch WithBudget leaked into Nary parent"
+        );
+    }
+
+    #[test]
+    fn plan_node_deep_with_budget_chain_drops_iteratively_on_256k_stack() {
+        let handle = std::thread::Builder::new()
+            .name("trampoline-budget-10k".into())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let ctx = make_ctx();
+                let mut node =
+                    PlanNode::leaf(|_| Box::new(VecChunksOp::new(vec![vec![1i64, 2, 3]])));
+                for _ in 0..10_000 {
+                    node = PlanNode::with_budget(node, Arc::clone(&ctx));
+                }
+                let _op = PlanNode::materialize(&node);
+                drop(node);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

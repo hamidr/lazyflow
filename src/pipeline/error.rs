@@ -36,7 +36,7 @@ impl<B: Send + 'static> Pipe<B> {
         let acquire = Arc::new(acquire);
         let use_resource = Arc::new(use_resource);
         let release = Arc::new(release);
-        Self::from_leaf(move || {
+        Self::from_leaf_with_ctx(move |mctx| {
             let acquire = Arc::clone(&acquire);
             let use_resource = Arc::clone(&use_resource);
             let release = Arc::clone(&release);
@@ -46,6 +46,7 @@ impl<B: Send + 'static> Pipe<B> {
                     use_resource,
                     release,
                 },
+                budget: mctx.budget_cloned(),
             })
         })
     }
@@ -71,13 +72,14 @@ impl<B: Send + 'static> Pipe<B> {
         f: impl Fn(PipeError) -> Pipe<B> + Send + Sync + 'static,
     ) -> Self {
         let f = Arc::new(f);
-        Self::from_unary(self.plan, move |child| {
+        Self::from_unary_with_ctx(self.plan, move |child, mctx| {
             let f = Arc::clone(&f);
             Box::new(PullHandleError {
                 child: Some(child),
                 handler: Box::new(move |e| f(e)),
                 fallback: None,
                 in_fallback: false,
+                budget: mctx.budget_cloned(),
             })
         })
     }
@@ -91,13 +93,14 @@ impl<B: Send + 'static> Pipe<B> {
         max_retries: usize,
     ) -> Self {
         let factory = Arc::new(factory);
-        Self::from_leaf(move || {
+        Self::from_leaf_with_ctx(move |mctx| {
             let factory = Arc::clone(&factory);
             Box::new(PullRetry {
                 factory: Box::new(move || factory()),
                 current: None,
                 remaining: max_retries + 1,
                 done: false,
+                budget: mctx.budget_cloned(),
             })
         })
     }

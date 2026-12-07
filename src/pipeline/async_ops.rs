@@ -105,8 +105,12 @@ impl<B: Send + 'static> Pipe<B> {
         f: impl Fn(B) -> Fut + Send + Sync + 'static,
     ) -> Pipe<C> {
         let f = Arc::new(f);
-        Pipe::from_unary(self.plan, move |child| {
-            Box::new(PullEvalFlatMap::<B, C, _>::new(child, Arc::clone(&f)))
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            Box::new(PullEvalFlatMap::<B, C, _>::new(
+                child,
+                Arc::clone(&f),
+                mctx.budget_cloned(),
+            ))
         })
     }
 

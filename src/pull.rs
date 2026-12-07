@@ -549,17 +549,23 @@ pub(crate) struct PullFlatMap<A: Send + 'static, B: Send + 'static, F> {
     current_sub: Option<Box<dyn StepOperator>>,
     pending: VecDeque<A>,
     waiting: FlatMapWait,
+    budget: Option<Arc<crate::budget::MemoryContext>>,
     _marker: PhantomData<fn() -> B>,
 }
 
 impl<A: Send + 'static, B: Send + 'static, F> PullFlatMap<A, B, F> {
-    pub(crate) fn new(child: Box<dyn StepOperator>, f: F) -> Self {
+    pub(crate) fn new(
+        child: Box<dyn StepOperator>,
+        f: F,
+        budget: Option<Arc<crate::budget::MemoryContext>>,
+    ) -> Self {
         Self {
             child: Some(child),
             f,
             current_sub: None,
             pending: VecDeque::new(),
             waiting: FlatMapWait::Idle,
+            budget,
             _marker: PhantomData,
         }
     }
@@ -575,7 +581,7 @@ impl<A: Send + 'static, B: Send + 'static, F: Fn(A) -> crate::pipeline::Pipe<B> 
         }
         if let Some(item) = self.pending.pop_front() {
             self.waiting = FlatMapWait::Sub;
-            return StepAction::PushSub((self.f)(item).into_step());
+            return StepAction::PushSub((self.f)(item).into_step_with_budget(self.budget.clone()));
         }
         self.waiting = FlatMapWait::Child;
         StepAction::PullChild(0)

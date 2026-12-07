@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 pub use fixpoint::Round;
 
+use crate::budget::MemoryContext;
 use crate::pull::PipeError;
-use crate::trampoline::{PlanNode, PullDriver, StepOperator};
+use crate::trampoline::{MaterializeCtx, PlanNode, PullDriver, StepOperator};
 
 /// Handle for emitting elements from [`Pipe::generate`].
 pub struct Emitter<B> {
@@ -88,8 +89,24 @@ impl<B: Send + 'static> Pipe<B> {
         }
     }
 
+    /// Attach a shared [`MemoryContext`] to this pipeline.
+    ///
+    /// When the pipeline is materialized, `ctx` propagates top-down to all
+    /// upstream buffering operators, dynamic inner pipes, and terminal
+    /// accumulators. If an outer `with_memory_budget` is already active, the
+    /// outer budget wins and inner overrides are ignored.
+    pub fn with_memory_budget(self, ctx: Arc<MemoryContext>) -> Self {
+        Self::from_plan(PlanNode::with_budget(self.plan, ctx))
+    }
+
     pub(crate) fn from_leaf(
         build: impl Fn() -> Box<dyn StepOperator> + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_plan(PlanNode::leaf(move |_ctx| build()))
+    }
+
+    pub(crate) fn from_leaf_with_ctx(
+        build: impl Fn(&MaterializeCtx<'_>) -> Box<dyn StepOperator> + Send + Sync + 'static,
     ) -> Self {
         Self::from_plan(PlanNode::leaf(build))
     }
@@ -97,6 +114,16 @@ impl<B: Send + 'static> Pipe<B> {
     pub(crate) fn from_unary(
         upstream: Arc<PlanNode>,
         build: impl Fn(Box<dyn StepOperator>) -> Box<dyn StepOperator> + Send + Sync + 'static,
+    ) -> Self {
+        Self::from_plan(PlanNode::unary(upstream, move |child, _ctx| build(child)))
+    }
+
+    pub(crate) fn from_unary_with_ctx(
+        upstream: Arc<PlanNode>,
+        build: impl Fn(Box<dyn StepOperator>, &MaterializeCtx<'_>) -> Box<dyn StepOperator>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self::from_plan(PlanNode::unary(upstream, build))
     }
@@ -109,6 +136,22 @@ impl<B: Send + 'static> Pipe<B> {
         + Sync
         + 'static,
     ) -> Self {
+        Self::from_plan(PlanNode::binary(left, right, move |l, r, _ctx| build(l, r)))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_binary_with_ctx(
+        left: Arc<PlanNode>,
+        right: Arc<PlanNode>,
+        build: impl Fn(
+            Box<dyn StepOperator>,
+            Box<dyn StepOperator>,
+            &MaterializeCtx<'_>,
+        ) -> Box<dyn StepOperator>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self::from_plan(PlanNode::binary(left, right, build))
     }
 
@@ -116,15 +159,43 @@ impl<B: Send + 'static> Pipe<B> {
         inputs: Vec<Arc<PlanNode>>,
         build: impl Fn(Vec<Box<dyn StepOperator>>) -> Box<dyn StepOperator> + Send + Sync + 'static,
     ) -> Self {
+        Self::from_plan(PlanNode::nary(inputs, move |children, _ctx| {
+            build(children)
+        }))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_nary_with_ctx(
+        inputs: Vec<Arc<PlanNode>>,
+        build: impl Fn(Vec<Box<dyn StepOperator>>, &MaterializeCtx<'_>) -> Box<dyn StepOperator>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self::from_plan(PlanNode::nary(inputs, build))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn into_step(self) -> Box<dyn StepOperator> {
         PlanNode::materialize(&self.plan)
     }
 
+    pub(crate) fn into_step_with_budget(
+        self,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Box<dyn StepOperator> {
+        PlanNode::materialize_with(&self.plan, budget)
+    }
+
     pub(crate) fn into_driver(self) -> PullDriver<B> {
         PullDriver::from_plan(&self.plan)
+    }
+
+    pub(crate) fn into_driver_with_budget(
+        self,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> PullDriver<B> {
+        PullDriver::from_plan_with_budget(&self.plan, budget)
     }
 }
 
@@ -1784,5 +1855,273 @@ mod tests {
             .collect()
             .await;
         assert!(result.is_err());
+    }
+
+    struct NoopBudget;
+
+    impl crate::budget::MemoryBudget for NoopBudget {
+        fn charge(&self, _bytes: usize) -> Result<(), crate::budget::MemoryExceeded> {
+            Ok(())
+        }
+
+        fn release(&self, _bytes: usize) {}
+    }
+
+    fn make_budget_ctx() -> Arc<crate::budget::MemoryContext> {
+        Arc::new(crate::budget::MemoryContext::new(Arc::new(NoopBudget)))
+    }
+
+    fn budget_probe_pipe(
+        values: Vec<i64>,
+        expected: Arc<crate::budget::MemoryContext>,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Pipe<i64> {
+        Pipe::from_leaf_with_ctx(move |mctx| {
+            if mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &expected)) {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Box::new(crate::pull::PullSource::new(values.clone()))
+        })
+    }
+
+    #[tokio::test]
+    async fn budget_propagates_through_flat_map() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&ctx);
+        let h = Arc::clone(&hits);
+        let out = Pipe::from_iter(vec![1i64, 2])
+            .flat_map(move |x| budget_probe_pipe(vec![x * 10], Arc::clone(&c), Arc::clone(&h)))
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(out, vec![10, 20]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn budget_propagates_through_flatten() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner1 = budget_probe_pipe(vec![1], Arc::clone(&ctx), Arc::clone(&hits));
+        let inner2 = budget_probe_pipe(vec![2], Arc::clone(&ctx), Arc::clone(&hits));
+        let out = Pipe::from_iter(vec![inner1, inner2])
+            .flatten()
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(out, vec![1, 2]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn budget_propagates_through_eval_flat_map() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&ctx);
+        let h = Arc::clone(&hits);
+        let out = Pipe::from_iter(vec![1i64, 2])
+            .eval_flat_map(move |x| {
+                let c = Arc::clone(&c);
+                let h = Arc::clone(&h);
+                async move { Ok(budget_probe_pipe(vec![x + 1], c, h)) }
+            })
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(out, vec![2, 3]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn budget_propagates_through_bracket() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&ctx);
+        let h = Arc::clone(&hits);
+        let out = Pipe::bracket(
+            || Box::pin(async { Ok(42i64) }),
+            move |res| budget_probe_pipe(vec![*res], Arc::clone(&c), Arc::clone(&h)),
+            |_| {},
+        )
+        .with_memory_budget(Arc::clone(&ctx))
+        .collect()
+        .await
+        .unwrap();
+        assert_eq!(out, vec![42]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_propagates_through_handle_error_with() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&ctx);
+        let h = Arc::clone(&hits);
+        let out = Pipe::from_iter(vec![1i64])
+            .eval_map(|_| async { Err::<i64, PipeError>(PipeError::Custom("boom".into())) })
+            .handle_error_with(move |_| budget_probe_pipe(vec![99], Arc::clone(&c), Arc::clone(&h)))
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(out, vec![99]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_propagates_through_retry() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&ctx);
+        let h = Arc::clone(&hits);
+        let a = Arc::clone(&attempts);
+        let out = Pipe::retry(
+            move || {
+                let n = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let probe = budget_probe_pipe(vec![10 + n as i64], Arc::clone(&c), Arc::clone(&h));
+                if n == 0 {
+                    probe.eval_map(|_| async {
+                        Err::<i64, PipeError>(PipeError::Custom("retry-me".into()))
+                    })
+                } else {
+                    probe
+                }
+            },
+            2,
+        )
+        .with_memory_budget(Arc::clone(&ctx))
+        .collect()
+        .await
+        .unwrap();
+        assert_eq!(out, vec![11]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn budget_propagates_through_fixpoint() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&ctx);
+        let h = Arc::clone(&hits);
+        let out = Pipe::from_iter(vec![1i64])
+            .fixpoint(move |round| {
+                let next: Vec<i64> = round
+                    .delta()
+                    .iter()
+                    .copied()
+                    .filter(|&x| x < 3)
+                    .map(|x| x + 1)
+                    .collect();
+                budget_probe_pipe(next, Arc::clone(&c), Arc::clone(&h))
+            })
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(out, vec![1, 2, 3]);
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn budget_propagates_through_switch_map() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&ctx);
+        let h = Arc::clone(&hits);
+        let out = Pipe::from_iter(vec![7i64])
+            .switch_map(move |x| budget_probe_pipe(vec![x * 2], Arc::clone(&c), Arc::clone(&h)))
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(out, vec![14]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn budget_propagates_through_par_join() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p1 = budget_probe_pipe(vec![1], Arc::clone(&ctx), Arc::clone(&hits));
+        let p2 = budget_probe_pipe(vec![2], Arc::clone(&ctx), Arc::clone(&hits));
+        let mut out = Pipe::from_iter(vec![p1, p2])
+            .par_join(2)
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        out.sort();
+        assert_eq!(out, vec![1, 2]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn budget_propagates_through_par_join_unbounded() {
+        let ctx = make_budget_ctx();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p1 = budget_probe_pipe(vec![3], Arc::clone(&ctx), Arc::clone(&hits));
+        let p2 = budget_probe_pipe(vec![4], Arc::clone(&ctx), Arc::clone(&hits));
+        let mut out = Pipe::from_iter(vec![p1, p2])
+            .par_join_unbounded()
+            .with_memory_budget(Arc::clone(&ctx))
+            .collect()
+            .await
+            .unwrap();
+        out.sort();
+        assert_eq!(out, vec![3, 4]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn budget_helpers_and_zip_branch_isolation() {
+        let left_ctx = make_budget_ctx();
+        let left_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let right_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let left = budget_probe_pipe(vec![1, 2], Arc::clone(&left_ctx), Arc::clone(&left_hits))
+            .with_memory_budget(Arc::clone(&left_ctx));
+        let right = budget_probe_pipe(vec![10, 20], Arc::clone(&left_ctx), Arc::clone(&right_hits));
+
+        let zipped = left.zip(right).collect().await.unwrap();
+        assert_eq!(zipped, vec![(1, 10), (2, 20)]);
+        assert_eq!(left_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(right_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let bin_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bs = Arc::clone(&bin_seen);
+        let c = Arc::clone(&left_ctx);
+        let a = Pipe::from_iter(vec![1i64]);
+        let b = Pipe::from_iter(vec![2i64]);
+        let bin = Pipe::<i64>::from_binary_with_ctx(a.plan, b.plan, move |l, _r, mctx| {
+            if mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &c)) {
+                bs.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            l
+        })
+        .with_memory_budget(Arc::clone(&left_ctx));
+        let _step = bin.into_step();
+        assert!(bin_seen.load(std::sync::atomic::Ordering::SeqCst));
+
+        let nary_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ns = Arc::clone(&nary_seen);
+        let c2 = Arc::clone(&left_ctx);
+        let nary = Pipe::<i64>::from_nary_with_ctx(
+            vec![Pipe::from_iter(vec![1i64]).plan],
+            move |mut children, mctx| {
+                if mctx.budget.is_some_and(|b| Arc::ptr_eq(b, &c2)) {
+                    ns.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                children.pop().unwrap()
+            },
+        )
+        .with_memory_budget(Arc::clone(&left_ctx));
+        let out = nary.collect().await.unwrap();
+        assert_eq!(out, vec![1]);
+        assert!(nary_seen.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
