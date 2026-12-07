@@ -8,7 +8,8 @@ Origin: [ADR-007](../ADR-007-operator-memory-budgets.md)
   result: merged [ADR-007 T2], 15 new propagation/isolation/256k-stack tests + full workspace clippy/tests/doc pass
 - [x] S3 done p1 work required ADR-007 T3 Budget Phase 1 pull-only queue operators with ChargeGuard and RAII tests (after: S2)
   result: merged [ADR-007 T3], 32 RAII/cap/custom-sizer tests in tests/memory_budget.rs + full workspace checks pass
-- [ ] S4 running p1 work required ADR-007 T4 Budget Phase 1 accumulating/blocking operators and promote distinct/distinct_by with RAII tests (after: S2)
+- [x] S4 done p1 work required ADR-007 T4 Budget Phase 1 accumulating/blocking operators and promote distinct/distinct_by with RAII tests (after: S2)
+  result: merged [ADR-007 T4], 60/60 tests in tests/memory_budget.rs + full workspace checks pass
 - [ ] S5 pending p1 work required ADR-007 T5 Budget Phase 2 channel-backed operators with ChargedChunk and channel RAII tests (after: S2)
 - [ ] S6 pending p1 work required ADR-007 T6 Add concurrent shared-arena chaos tests and public docs (after: S3, S4, S5)
 - [ ] S7 pending p1 gate required ADR-007 G1 Run cargo test memory_budget (after: S3, S4)

@@ -1,8 +1,9 @@
 //! Internal step operator structs used by pipeline operators.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -954,12 +955,16 @@ pub(super) fn start_partition<B: Send + 'static>(
 }
 
 pub(super) struct PullGroupAdjacentBy<B: Send + 'static, K> {
-    pub(super) child: Option<Box<dyn StepOperator>>,
-    pub(super) key_fn: Box<dyn Fn(&B) -> K + Send + Sync>,
-    pub(super) current_key: Option<K>,
-    pub(super) current_group: Vec<B>,
-    pub(super) pending: VecDeque<B>,
-    pub(super) done: bool,
+    child: Option<Box<dyn StepOperator>>,
+    key_fn: Box<dyn Fn(&B) -> K + Send + Sync>,
+    current_key: Option<Charged<K>>,
+    current_group: Vec<B>,
+    current_group_bytes: usize,
+    pending: VecDeque<Charged<B>>,
+    done: bool,
+    guard: ChargeGuard,
+    item_sizer: Sizer<B>,
+    key_sizer: Sizer<K>,
 }
 
 impl<B, K> PullGroupAdjacentBy<B, K>
@@ -967,32 +972,93 @@ where
     B: Send + 'static,
     K: PartialEq + Send + 'static,
 {
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        key_fn: Box<dyn Fn(&B) -> K + Send + Sync>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let item_sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
+        let key_sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<K>())
+            .unwrap_or(Sizer::SizeOf);
+        Self {
+            child: Some(child),
+            key_fn,
+            current_key: None,
+            current_group: Vec::new(),
+            current_group_bytes: 0,
+            pending: VecDeque::new(),
+            done: false,
+            guard: ChargeGuard::new(budget),
+            item_sizer,
+            key_sizer,
+        }
+    }
+
+    fn clear_retained(&mut self) {
+        self.pending.clear();
+        self.current_group.clear();
+        self.current_group_bytes = 0;
+        self.current_key = None;
+        self.guard.release_all();
+    }
+
     fn advance(&mut self) -> StepAction {
-        while let Some(item) = self.pending.pop_front() {
+        while let Some(charged_item) = self.pending.pop_front() {
+            let (item, item_bytes) = charged_item.into_parts();
             let k = (self.key_fn)(&item);
             match &self.current_key {
-                Some(ck) if *ck == k => {
+                Some(ck) if ck.value == k => {
                     self.current_group.push(item);
+                    self.current_group_bytes = self.current_group_bytes.saturating_add(item_bytes);
                 }
                 Some(_) => {
                     let group = std::mem::take(&mut self.current_group);
-                    let prev_key = self.current_key.take().unwrap();
-                    self.current_key = Some(k);
+                    let group_bytes = std::mem::take(&mut self.current_group_bytes);
+                    let (prev_key, prev_key_bytes) = self.current_key.take().unwrap().into_parts();
+                    self.guard
+                        .release(prev_key_bytes.saturating_add(group_bytes));
+                    let charged_key = match self.guard.charge_item(k, &self.key_sizer) {
+                        Ok(ck) => ck,
+                        Err(e) => {
+                            self.done = true;
+                            self.clear_retained();
+                            return StepAction::Fail(e);
+                        }
+                    };
+                    self.current_key = Some(charged_key);
                     self.current_group.push(item);
+                    self.current_group_bytes = item_bytes;
                     return StepAction::Emit(Some(pack_chunk(vec![(prev_key, group)])));
                 }
                 None => {
-                    self.current_key = Some(k);
+                    let charged_key = match self.guard.charge_item(k, &self.key_sizer) {
+                        Ok(ck) => ck,
+                        Err(e) => {
+                            self.done = true;
+                            self.clear_retained();
+                            return StepAction::Fail(e);
+                        }
+                    };
+                    self.current_key = Some(charged_key);
                     self.current_group.push(item);
+                    self.current_group_bytes = item_bytes;
                 }
             }
         }
         if self.done {
             if self.current_group.is_empty() {
+                self.clear_retained();
                 return StepAction::Emit(None);
             }
             let group = std::mem::take(&mut self.current_group);
-            let key = self.current_key.take().unwrap();
+            let group_bytes = std::mem::take(&mut self.current_group_bytes);
+            let (key, key_bytes) = self.current_key.take().unwrap().into_parts();
+            self.guard.release(key_bytes.saturating_add(group_bytes));
             return StepAction::Emit(Some(pack_chunk(vec![(key, group)])));
         }
         StepAction::PullChild(0)
@@ -1008,14 +1074,26 @@ where
         match input {
             StepInput::Start => self.advance(),
             StepInput::Chunk(Some(chunk)) => {
-                self.pending.extend(unpack_chunk::<B>(chunk));
+                if let Err(e) = self.guard.extend_queue(
+                    &mut self.pending,
+                    unpack_chunk::<B>(chunk),
+                    &self.item_sizer,
+                ) {
+                    self.done = true;
+                    self.clear_retained();
+                    return StepAction::Fail(e);
+                }
                 self.advance()
             }
             StepInput::Chunk(None) => {
                 self.done = true;
                 self.advance()
             }
-            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::Error(e) => {
+                self.done = true;
+                self.clear_retained();
+                StepAction::Fail(e)
+            }
             StepInput::SubChunk(_, _) => unreachable!(),
         }
     }
@@ -2525,11 +2603,36 @@ impl<K: Ord, B> Ord for Keyed<K, B> {
 }
 
 pub(super) struct PullTopN<B: Send + 'static, K: Ord + Send + 'static> {
-    pub(super) child: Option<Box<dyn StepOperator>>,
-    pub(super) k: usize,
-    pub(super) key_fn: Arc<dyn Fn(&B) -> K + Send + Sync>,
-    pub(super) heap: BinaryHeap<Reverse<Keyed<K, B>>>,
-    pub(super) done: bool,
+    child: Option<Box<dyn StepOperator>>,
+    k: usize,
+    key_fn: Arc<dyn Fn(&B) -> K + Send + Sync>,
+    heap: BinaryHeap<Reverse<Keyed<K, Charged<B>>>>,
+    done: bool,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
+}
+
+impl<B: Send + 'static, K: Ord + Send + 'static> PullTopN<B, K> {
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        k: usize,
+        key_fn: Arc<dyn Fn(&B) -> K + Send + Sync>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
+        Self {
+            child: Some(child),
+            k,
+            key_fn,
+            heap: BinaryHeap::new(),
+            done: false,
+            guard: ChargeGuard::new(budget),
+            sizer,
+        }
+    }
 }
 
 impl<B: Send + 'static, K: Ord + Send + 'static> StepOperator for PullTopN<B, K> {
@@ -2546,9 +2649,33 @@ impl<B: Send + 'static, K: Ord + Send + 'static> StepOperator for PullTopN<B, K>
             StepInput::Chunk(Some(chunk)) => {
                 for item in unpack_chunk::<B>(chunk) {
                     let key = (self.key_fn)(&item);
-                    self.heap.push(Reverse(Keyed { key, item }));
-                    if self.heap.len() > self.k {
-                        self.heap.pop();
+                    if self.heap.len() < self.k {
+                        let charged = match self.guard.charge_item(item, &self.sizer) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                self.done = true;
+                                self.heap.clear();
+                                self.guard.release_all();
+                                return StepAction::Fail(e);
+                            }
+                        };
+                        self.heap.push(Reverse(Keyed { key, item: charged }));
+                    } else if let Some(Reverse(min_entry)) = self.heap.peek() {
+                        if key > min_entry.key {
+                            if let Some(Reverse(evicted)) = self.heap.pop() {
+                                self.guard.release(evicted.item.bytes);
+                            }
+                            let charged = match self.guard.charge_item(item, &self.sizer) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    self.done = true;
+                                    self.heap.clear();
+                                    self.guard.release_all();
+                                    return StepAction::Fail(e);
+                                }
+                            };
+                            self.heap.push(Reverse(Keyed { key, item: charged }));
+                        }
                     }
                 }
                 StepAction::PullChild(0)
@@ -2558,8 +2685,9 @@ impl<B: Send + 'static, K: Ord + Send + 'static> StepOperator for PullTopN<B, K>
                 let out: Vec<B> = std::mem::take(&mut self.heap)
                     .into_sorted_vec()
                     .into_iter()
-                    .map(|Reverse(keyed)| keyed.item)
+                    .map(|Reverse(keyed)| keyed.item.value)
                     .collect();
+                self.guard.release_all();
                 if out.is_empty() {
                     StepAction::Emit(None)
                 } else {
@@ -2569,6 +2697,7 @@ impl<B: Send + 'static, K: Ord + Send + 'static> StepOperator for PullTopN<B, K>
             StepInput::Error(e) => {
                 self.done = true;
                 self.heap.clear();
+                self.guard.release_all();
                 StepAction::Fail(e)
             }
             StepInput::SubChunk(_, _) => unreachable!(),
@@ -2593,11 +2722,35 @@ impl<B: Send + 'static, K: Ord + Send + 'static> StepOperator for PullTopN<B, K>
 }
 
 pub(super) struct PullFoldCollect<B: Send + 'static, C: Send + 'static> {
-    pub(super) child: Option<Box<dyn StepOperator>>,
+    child: Option<Box<dyn StepOperator>>,
     #[allow(clippy::type_complexity)]
-    pub(super) transform: Arc<dyn Fn(Vec<B>) -> Result<Vec<C>, PipeError> + Send + Sync>,
-    pub(super) buffer: Vec<B>,
-    pub(super) done: bool,
+    transform: Arc<dyn Fn(Vec<B>) -> Result<Vec<C>, PipeError> + Send + Sync>,
+    buffer: Vec<B>,
+    done: bool,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
+}
+
+impl<B: Send + 'static, C: Send + 'static> PullFoldCollect<B, C> {
+    #[allow(clippy::type_complexity)]
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        transform: Arc<dyn Fn(Vec<B>) -> Result<Vec<C>, PipeError> + Send + Sync>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
+        Self {
+            child: Some(child),
+            transform,
+            buffer: Vec::new(),
+            done: false,
+            guard: ChargeGuard::new(budget),
+            sizer,
+        }
+    }
 }
 
 impl<B: Send + 'static, C: Send + 'static> StepOperator for PullFoldCollect<B, C> {
@@ -2612,6 +2765,15 @@ impl<B: Send + 'static, C: Send + 'static> StepOperator for PullFoldCollect<B, C
             }
             StepInput::Chunk(Some(chunk)) => {
                 let items = unpack_chunk::<B>(chunk);
+                if self.guard.is_enabled() {
+                    let bytes = self.sizer.size_of_slice(&items);
+                    if let Err(e) = self.guard.charge(bytes) {
+                        self.done = true;
+                        self.buffer.clear();
+                        self.guard.release_all();
+                        return StepAction::Fail(e);
+                    }
+                }
                 if self.buffer.is_empty() {
                     self.buffer = items;
                 } else {
@@ -2623,6 +2785,7 @@ impl<B: Send + 'static, C: Send + 'static> StepOperator for PullFoldCollect<B, C
             StepInput::Chunk(None) => {
                 self.done = true;
                 let buffer = std::mem::take(&mut self.buffer);
+                self.guard.release_all();
                 match (self.transform)(buffer) {
                     Ok(out) if out.is_empty() => StepAction::Emit(None),
                     Ok(out) => StepAction::Emit(Some(pack_chunk(out))),
@@ -2632,6 +2795,186 @@ impl<B: Send + 'static, C: Send + 'static> StepOperator for PullFoldCollect<B, C
             StepInput::Error(e) => {
                 self.done = true;
                 self.buffer.clear();
+                self.guard.release_all();
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
+pub(super) struct PullDistinct<B: Send + 'static> {
+    child: Option<Box<dyn StepOperator>>,
+    seen: HashSet<B>,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
+}
+
+impl<B: Hash + Eq + Clone + Send + 'static> PullDistinct<B> {
+    pub(super) fn new(child: Box<dyn StepOperator>, budget: Option<Arc<MemoryContext>>) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
+        Self {
+            child: Some(child),
+            seen: HashSet::new(),
+            guard: ChargeGuard::new(budget),
+            sizer,
+        }
+    }
+}
+
+impl<B: Hash + Eq + Clone + Send + 'static> StepOperator for PullDistinct<B> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) => {
+                let items = unpack_chunk::<B>(chunk);
+                let mut out = Vec::new();
+                if self.guard.is_enabled() {
+                    for item in items {
+                        if !self.seen.contains(&item) {
+                            let bytes = self.sizer.size_of(&item);
+                            if let Err(e) = self.guard.charge(bytes) {
+                                self.seen.clear();
+                                self.guard.release_all();
+                                return StepAction::Fail(e);
+                            }
+                            self.seen.insert(item.clone());
+                            out.push(item);
+                        }
+                    }
+                } else {
+                    for item in items {
+                        if self.seen.insert(item.clone()) {
+                            out.push(item);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    StepAction::PullChild(0)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(out)))
+                }
+            }
+            StepInput::Chunk(None) => {
+                self.seen.clear();
+                self.guard.release_all();
+                StepAction::Emit(None)
+            }
+            StepInput::Error(e) => {
+                self.seen.clear();
+                self.guard.release_all();
+                StepAction::Fail(e)
+            }
+            StepInput::SubChunk(_, _) => unreachable!(),
+        }
+    }
+
+    fn take_child(&mut self, slot: usize) -> Option<Box<dyn StepOperator>> {
+        debug_assert_eq!(slot, 0);
+        self.child.take()
+    }
+
+    fn put_child(&mut self, slot: usize, child: Box<dyn StepOperator>) {
+        debug_assert_eq!(slot, 0);
+        self.child = Some(child);
+    }
+
+    fn drain_children(&mut self, out: &mut Vec<Box<dyn StepOperator>>) {
+        if let Some(c) = self.child.take() {
+            out.push(c);
+        }
+    }
+}
+
+pub(super) struct PullDistinctBy<B: Send + 'static, K: Hash + Eq + Send + 'static> {
+    child: Option<Box<dyn StepOperator>>,
+    key_fn: Arc<dyn Fn(&B) -> K + Send + Sync>,
+    seen: HashSet<K>,
+    guard: ChargeGuard,
+    sizer: Sizer<K>,
+}
+
+impl<B: Send + 'static, K: Hash + Eq + Send + 'static> PullDistinctBy<B, K> {
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        key_fn: Arc<dyn Fn(&B) -> K + Send + Sync>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<K>())
+            .unwrap_or(Sizer::SizeOf);
+        Self {
+            child: Some(child),
+            key_fn,
+            seen: HashSet::new(),
+            guard: ChargeGuard::new(budget),
+            sizer,
+        }
+    }
+}
+
+impl<B: Send + 'static, K: Hash + Eq + Send + 'static> StepOperator for PullDistinctBy<B, K> {
+    fn step(&mut self, input: StepInput) -> StepAction {
+        match input {
+            StepInput::Start => StepAction::PullChild(0),
+            StepInput::Chunk(Some(chunk)) => {
+                let items = unpack_chunk::<B>(chunk);
+                let mut out = Vec::new();
+                if self.guard.is_enabled() {
+                    for item in items {
+                        let k = (self.key_fn)(&item);
+                        if !self.seen.contains(&k) {
+                            let bytes = self.sizer.size_of(&k);
+                            if let Err(e) = self.guard.charge(bytes) {
+                                self.seen.clear();
+                                self.guard.release_all();
+                                return StepAction::Fail(e);
+                            }
+                            self.seen.insert(k);
+                            out.push(item);
+                        }
+                    }
+                } else {
+                    for item in items {
+                        if self.seen.insert((self.key_fn)(&item)) {
+                            out.push(item);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    StepAction::PullChild(0)
+                } else {
+                    StepAction::Emit(Some(pack_chunk(out)))
+                }
+            }
+            StepInput::Chunk(None) => {
+                self.seen.clear();
+                self.guard.release_all();
+                StepAction::Emit(None)
+            }
+            StepInput::Error(e) => {
+                self.seen.clear();
+                self.guard.release_all();
                 StepAction::Fail(e)
             }
             StepInput::SubChunk(_, _) => unreachable!(),

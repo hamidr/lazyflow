@@ -509,14 +509,12 @@ impl<B: Send + 'static> Pipe<B> {
     where
         B: std::hash::Hash + Eq + Clone + Sync,
     {
-        self.scan(std::collections::HashSet::<B>::new(), |seen, item| {
-            if seen.insert(item.clone()) {
-                Some(item)
-            } else {
-                None
-            }
+        Pipe::from_unary_with_ctx(self.plan, |child, mctx| {
+            Box::new(super::pull_ops::PullDistinct::<B>::new(
+                child,
+                mctx.budget_cloned(),
+            ))
         })
-        .and_then(|x| x)
     }
 
     /// Remove duplicates by key, keeping the first occurrence of each key.
@@ -530,15 +528,14 @@ impl<B: Send + 'static> Pipe<B> {
     where
         B: Clone + Sync,
     {
-        let key = Arc::new(key);
-        self.scan(std::collections::HashSet::<K>::new(), move |seen, item| {
-            if seen.insert(key(&item)) {
-                Some(item)
-            } else {
-                None
-            }
+        let key: Arc<dyn Fn(&B) -> K + Send + Sync> = Arc::new(key);
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            Box::new(super::pull_ops::PullDistinctBy::<B, K>::new(
+                child,
+                Arc::clone(&key),
+                mctx.budget_cloned(),
+            ))
         })
-        .and_then(|x| x)
     }
 
     /// Group consecutive elements that share the same key.
@@ -554,16 +551,13 @@ impl<B: Send + 'static> Pipe<B> {
         key: impl Fn(&B) -> K + Send + Sync + 'static,
     ) -> Pipe<(K, Vec<B>)> {
         let key = Arc::new(key);
-        Pipe::from_unary(self.plan, move |child| {
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
             let key = Arc::clone(&key);
-            Box::new(super::pull_ops::PullGroupAdjacentBy {
-                child: Some(child),
-                key_fn: Box::new(move |b: &B| key(b)),
-                current_key: None,
-                current_group: Vec::new(),
-                pending: std::collections::VecDeque::new(),
-                done: false,
-            })
+            Box::new(super::pull_ops::PullGroupAdjacentBy::new(
+                child,
+                Box::new(move |b: &B| key(b)),
+                mctx.budget_cloned(),
+            ))
         })
     }
 
@@ -601,13 +595,12 @@ impl<B: Send + 'static> Pipe<B> {
         let transform: Arc<
             dyn Fn(Vec<B>) -> Result<Vec<C>, crate::pull::PipeError> + Send + Sync,
         > = Arc::new(transform);
-        Pipe::from_unary(self.plan, move |child| {
-            Box::new(super::pull_ops::PullFoldCollect {
-                child: Some(child),
-                transform: Arc::clone(&transform),
-                buffer: Vec::new(),
-                done: false,
-            })
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            Box::new(super::pull_ops::PullFoldCollect::new(
+                child,
+                Arc::clone(&transform),
+                mctx.budget_cloned(),
+            ))
         })
     }
 
@@ -626,14 +619,13 @@ impl<B: Send + 'static> Pipe<B> {
         key: impl Fn(&B) -> K + Send + Sync + 'static,
     ) -> Self {
         let key: Arc<dyn Fn(&B) -> K + Send + Sync> = Arc::new(key);
-        Pipe::from_unary(self.plan, move |child| {
-            Box::new(super::pull_ops::PullTopN {
-                child: Some(child),
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            Box::new(super::pull_ops::PullTopN::new(
+                child,
                 k,
-                key_fn: Arc::clone(&key),
-                heap: std::collections::BinaryHeap::new(),
-                done: false,
-            })
+                Arc::clone(&key),
+                mctx.budget_cloned(),
+            ))
         })
     }
 

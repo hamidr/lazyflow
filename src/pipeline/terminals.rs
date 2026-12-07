@@ -1,6 +1,7 @@
 //! Terminal operations and specialized impls: collect, fold, count, for_each,
 //! first, last, unchunks, flatten, unzip.
 
+use crate::budget::{ChargeGuard, Sizer};
 use crate::pull::PipeError;
 
 use super::Pipe;
@@ -10,8 +11,18 @@ impl<B: Send + 'static> Pipe<B> {
     /// Collect all elements into a `Vec`.
     pub async fn collect(self) -> Result<Vec<B>, PipeError> {
         let mut root = self.into_driver();
+        let budget = root.budget().cloned();
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
+        let mut guard = ChargeGuard::new(budget);
         let mut all = Vec::new();
         while let Some(chunk) = root.next_chunk().await? {
+            if guard.is_enabled() {
+                let bytes = sizer.size_of_slice(&chunk);
+                guard.charge(bytes)?;
+            }
             if all.is_empty() {
                 all = chunk;
             } else {

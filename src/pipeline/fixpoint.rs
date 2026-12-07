@@ -12,6 +12,7 @@ use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
 use super::Pipe;
+use crate::budget::{ChargeGuard, MemoryContext, Sizer};
 use crate::trampoline::{StepAction, StepInput, StepOperator, pack_chunk, unpack_chunk};
 
 /// What one round of [`Pipe::fixpoint`] reads.
@@ -116,16 +117,12 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static> Pipe<B> {
     {
         let step: Step<B> = Arc::new(step);
         Self::from_unary_with_ctx(self.plan, move |seed, mctx| {
-            Box::new(PullFixpoint {
-                current: Some(seed),
-                step: Arc::clone(&step),
+            Box::new(PullFixpoint::<B, S>::new(
+                seed,
+                Arc::clone(&step),
                 max_rounds,
-                rounds_run: 0,
-                seen: HashSet::<B, S>::default(),
-                newest: None,
-                found: Vec::new(),
-                budget: mctx.budget_cloned(),
-            })
+                mctx.budget_cloned(),
+            ))
         })
     }
 }
@@ -138,10 +135,43 @@ struct PullFixpoint<B: Send + 'static, S> {
     seen: HashSet<B, S>,
     newest: Option<Arc<Segment<B>>>,
     found: Vec<B>,
-    budget: Option<Arc<crate::budget::MemoryContext>>,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
+}
+
+impl<B: Clone + Eq + Hash + Send + Sync + 'static, S: BuildHasher + Default> PullFixpoint<B, S> {
+    fn new(
+        seed: Box<dyn StepOperator>,
+        step: Step<B>,
+        max_rounds: Option<usize>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
+        Self {
+            current: Some(seed),
+            step,
+            max_rounds,
+            rounds_run: 0,
+            seen: HashSet::<B, S>::default(),
+            newest: None,
+            found: Vec::new(),
+            guard: ChargeGuard::new(budget),
+            sizer,
+        }
+    }
 }
 
 impl<B: Clone + Eq + Hash + Send + Sync + 'static, S: BuildHasher> PullFixpoint<B, S> {
+    fn clear_retained(&mut self) {
+        self.seen.clear();
+        self.found.clear();
+        self.newest = None;
+        self.guard.release_all();
+    }
+
     fn next_round(&mut self) -> Option<Box<dyn StepOperator>> {
         if self.found.is_empty() || self.max_rounds.is_some_and(|m| self.rounds_run >= m) {
             return None;
@@ -156,7 +186,7 @@ impl<B: Clone + Eq + Hash + Send + Sync + 'static, S: BuildHasher> PullFixpoint<
             number: self.rounds_run,
             newest,
         };
-        Some((self.step)(round).into_step_with_budget(self.budget.clone()))
+        Some((self.step)(round).into_step_with_budget(self.guard.context_cloned()))
     }
 }
 
@@ -172,23 +202,47 @@ where
                 None => StepAction::Emit(None),
             },
             StepInput::SubChunk(chunk, cur) => {
-                let new: Vec<B> = unpack_chunk::<B>(chunk)
-                    .into_iter()
-                    .filter(|item| self.seen.insert(item.clone()))
-                    .collect();
+                let items = unpack_chunk::<B>(chunk);
+                let mut new = Vec::new();
+                if self.guard.is_enabled() {
+                    for item in items {
+                        if !self.seen.contains(&item) {
+                            let retained_bytes = self.sizer.size_of(&item).saturating_mul(2);
+                            if let Err(e) = self.guard.charge(retained_bytes) {
+                                self.clear_retained();
+                                return StepAction::Fail(e);
+                            }
+                            self.seen.insert(item.clone());
+                            self.found.push(item.clone());
+                            new.push(item);
+                        }
+                    }
+                } else {
+                    for item in items {
+                        if self.seen.insert(item.clone()) {
+                            self.found.push(item.clone());
+                            new.push(item);
+                        }
+                    }
+                }
                 if new.is_empty() {
                     StepAction::PushSub(cur)
                 } else {
-                    self.found.extend(new.iter().cloned());
                     self.current = Some(cur);
                     StepAction::Emit(Some(pack_chunk(new)))
                 }
             }
             StepInput::Chunk(None) => match self.next_round() {
                 Some(next) => StepAction::PushSub(next),
-                None => StepAction::Emit(None),
+                None => {
+                    self.clear_retained();
+                    StepAction::Emit(None)
+                }
             },
-            StepInput::Error(e) => StepAction::Fail(e),
+            StepInput::Error(e) => {
+                self.clear_retained();
+                StepAction::Fail(e)
+            }
             StepInput::Chunk(Some(_)) => unreachable!(),
         }
     }
