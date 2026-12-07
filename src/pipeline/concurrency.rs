@@ -137,8 +137,8 @@ impl<B: Send + 'static> Pipe<B> {
     /// Buffers leftover elements across chunk boundaries so no data is
     /// lost when left and right chunks have different sizes.
     pub fn zip<C: Send + 'static>(self, other: Pipe<C>) -> Pipe<(B, C)> {
-        Pipe::from_binary(self.plan, other.plan, |left, right| {
-            Box::new(PullZip::<B, C>::new(left, right))
+        Pipe::from_binary_with_ctx(self.plan, other.plan, |left, right, mctx| {
+            Box::new(PullZip::<B, C>::new(left, right, mctx.budget_cloned()))
         })
     }
 

@@ -31,8 +31,12 @@ impl<B: Send + 'static> Pipe<B> {
     /// spaced by `duration`. Runs inline (no background task) -- sleeps
     /// during pull if the rate limit has not elapsed.
     pub fn throttle(self, duration: std::time::Duration) -> Self {
-        Self::from_unary(self.plan, move |child| {
-            Box::new(PullThrottle::<B>::new(child, duration))
+        Self::from_unary_with_ctx(self.plan, move |child, mctx| {
+            Box::new(PullThrottle::<B>::new(
+                child,
+                duration,
+                mctx.budget_cloned(),
+            ))
         })
     }
 

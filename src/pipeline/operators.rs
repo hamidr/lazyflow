@@ -400,8 +400,8 @@ impl<B: Send + 'static> Pipe<B> {
     /// is chunked.
     pub fn chunks(self, size: usize) -> Pipe<Vec<B>> {
         let size = size.max(1);
-        Pipe::from_unary(self.plan, move |child| {
-            Box::new(PullChunks::<B>::new(child, size))
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            Box::new(PullChunks::<B>::new(child, size, mctx.budget_cloned()))
         })
     }
 
@@ -416,13 +416,12 @@ impl<B: Send + 'static> Pipe<B> {
         B: Clone + Sync,
     {
         let size = size.max(1);
-        Pipe::from_unary(self.plan, move |child| {
-            Box::new(PullSlidingWindow::<B> {
-                child: Some(child),
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            Box::new(PullSlidingWindow::<B>::new(
+                child,
                 size,
-                buffer: std::collections::VecDeque::with_capacity(size),
-                done: false,
-            })
+                mctx.budget_cloned(),
+            ))
         })
     }
 
@@ -460,8 +459,8 @@ impl<B: Send + 'static> Pipe<B> {
     /// is chunked, and a slow source is waited for, not skipped. When one
     /// pipe exhausts, remaining elements from the other are drained.
     pub fn interleave(self, other: Pipe<B>) -> Self {
-        Self::from_binary(self.plan, other.plan, |left, right| {
-            Box::new(PullInterleave::<B>::new(left, right))
+        Self::from_binary_with_ctx(self.plan, other.plan, |left, right, mctx| {
+            Box::new(PullInterleave::<B>::new(left, right, mctx.budget_cloned()))
         })
     }
 

@@ -6,7 +6,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::budget::MemoryContext;
+use crate::budget::{ChargeGuard, Charged, MemoryContext, Sizer};
 use crate::pull::PipeError;
 use crate::trampoline::{
     AnyChunk, PlanNode, PullDriver, StepAction, StepGuard, StepInput, StepOperator, drop_operator,
@@ -158,7 +158,7 @@ impl<B: Send + 'static, R: Send + Sync + 'static> StepOperator for PullBracket<B
 
 struct Side<B> {
     pull: Option<Box<dyn StepOperator>>,
-    buf: VecDeque<B>,
+    buf: VecDeque<Charged<B>>,
     done: bool,
 }
 
@@ -184,31 +184,48 @@ pub(super) struct PullInterleave<B: Send + 'static> {
     sides: [Side<B>; 2],
     turn: usize,
     refilling: usize,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
 }
 
 impl<B: Send + 'static> PullInterleave<B> {
-    pub(super) fn new(left: Box<dyn StepOperator>, right: Box<dyn StepOperator>) -> Self {
+    pub(super) fn new(
+        left: Box<dyn StepOperator>,
+        right: Box<dyn StepOperator>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
         Self {
             sides: [Side::new(left), Side::new(right)],
             turn: 0,
             refilling: 0,
+            guard: ChargeGuard::new(budget),
+            sizer,
         }
     }
 
     fn advance(&mut self) -> StepAction {
         let mut out = Vec::new();
+        let mut released = 0usize;
         loop {
             let (turn, other) = (self.turn, 1 - self.turn);
             if self.sides[turn].needs_refill() {
+                self.guard.release(released);
                 if !out.is_empty() {
                     return StepAction::Emit(Some(pack_chunk(out)));
                 }
                 self.refilling = turn;
                 return StepAction::PullChild(turn);
             } else if let Some(item) = self.sides[turn].buf.pop_front() {
-                out.push(item);
+                let (value, bytes) = item.into_parts();
+                released = released.saturating_add(bytes);
+                out.push(value);
                 self.turn = other;
             } else if self.sides[other].exhausted() {
+                self.guard.release(released);
                 return if out.is_empty() {
                     StepAction::Emit(None)
                 } else {
@@ -226,9 +243,13 @@ impl<B: Send + 'static> StepOperator for PullInterleave<B> {
         match input {
             StepInput::Start => self.advance(),
             StepInput::Chunk(Some(chunk)) => {
-                self.sides[self.refilling]
-                    .buf
-                    .extend(unpack_chunk::<B>(chunk));
+                if let Err(e) = self.guard.extend_queue(
+                    &mut self.sides[self.refilling].buf,
+                    unpack_chunk::<B>(chunk),
+                    &self.sizer,
+                ) {
+                    return StepAction::Fail(e);
+                }
                 self.advance()
             }
             StepInput::Chunk(None) => {
@@ -322,19 +343,31 @@ impl<B: Clone + Send + Sync + 'static> StepOperator for PullIntersperse<B> {
 pub(super) struct PullThrottle<B: Send + 'static> {
     child: Option<Box<dyn StepOperator>>,
     duration: std::time::Duration,
-    pending: VecDeque<B>,
+    pending: VecDeque<Charged<B>>,
     last: Option<tokio::time::Instant>,
     sleeping: bool,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
 }
 
 impl<B: Send + 'static> PullThrottle<B> {
-    pub(super) fn new(child: Box<dyn StepOperator>, duration: std::time::Duration) -> Self {
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        duration: std::time::Duration,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
         Self {
             child: Some(child),
             duration,
             pending: VecDeque::new(),
             last: None,
             sleeping: false,
+            guard: ChargeGuard::new(budget),
+            sizer,
         }
     }
 
@@ -351,7 +384,11 @@ impl<B: Send + 'static> PullThrottle<B> {
             }));
         }
         self.last = Some(tokio::time::Instant::now());
-        StepAction::Emit(self.pending.pop_front().map(|item| pack_chunk(vec![item])))
+        StepAction::Emit(
+            self.guard
+                .pop_front(&mut self.pending)
+                .map(|item| pack_chunk(vec![item])),
+        )
     }
 }
 
@@ -363,10 +400,20 @@ impl<B: Send + 'static> StepOperator for PullThrottle<B> {
                 let _ = opt;
                 self.sleeping = false;
                 self.last = Some(tokio::time::Instant::now());
-                StepAction::Emit(self.pending.pop_front().map(|item| pack_chunk(vec![item])))
+                StepAction::Emit(
+                    self.guard
+                        .pop_front(&mut self.pending)
+                        .map(|item| pack_chunk(vec![item])),
+                )
             }
             StepInput::Chunk(Some(chunk)) => {
-                self.pending.extend(unpack_chunk::<B>(chunk));
+                if let Err(e) = self.guard.extend_queue(
+                    &mut self.pending,
+                    unpack_chunk::<B>(chunk),
+                    &self.sizer,
+                ) {
+                    return StepAction::Fail(e);
+                }
                 self.emit_or_sleep()
             }
             StepInput::Chunk(None) => StepAction::Emit(None),
@@ -405,19 +452,25 @@ enum FlattenWait {
 pub(super) struct PullFlatten<B: Send + 'static> {
     outer: Option<Box<dyn StepOperator>>,
     inner: Option<Box<dyn StepOperator>>,
-    pending: VecDeque<Pipe<B>>,
+    pending: VecDeque<Charged<Pipe<B>>>,
     waiting: FlattenWait,
-    budget: Option<Arc<MemoryContext>>,
+    guard: ChargeGuard,
+    sizer: Sizer<Pipe<B>>,
 }
 
 impl<B: Send + 'static> PullFlatten<B> {
     pub(super) fn new(outer: Box<dyn StepOperator>, budget: Option<Arc<MemoryContext>>) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<Pipe<B>>())
+            .unwrap_or(Sizer::SizeOf);
         Self {
             outer: Some(outer),
             inner: None,
             pending: VecDeque::new(),
             waiting: FlattenWait::Idle,
-            budget,
+            guard: ChargeGuard::new(budget),
+            sizer,
         }
     }
 
@@ -426,9 +479,9 @@ impl<B: Send + 'static> PullFlatten<B> {
             self.waiting = FlattenWait::Inner;
             return StepAction::PushSub(inner);
         }
-        if let Some(pipe) = self.pending.pop_front() {
+        if let Some(pipe) = self.guard.pop_front(&mut self.pending) {
             self.waiting = FlattenWait::Inner;
-            return StepAction::PushSub(pipe.into_step_with_budget(self.budget.clone()));
+            return StepAction::PushSub(pipe.into_step_with_budget(self.guard.context_cloned()));
         }
         self.waiting = FlattenWait::Outer;
         StepAction::PullChild(0)
@@ -446,7 +499,14 @@ impl<B: Send + 'static> StepOperator for PullFlatten<B> {
             }
             StepInput::Chunk(Some(chunk)) => {
                 debug_assert!(self.waiting == FlattenWait::Outer);
-                self.pending.extend(unpack_chunk::<Pipe<B>>(chunk));
+                if let Err(e) = self.guard.extend_queue(
+                    &mut self.pending,
+                    unpack_chunk::<Pipe<B>>(chunk),
+                    &self.sizer,
+                ) {
+                    self.waiting = FlattenWait::Idle;
+                    return StepAction::Fail(e);
+                }
                 self.pull_next_source()
             }
             StepInput::Chunk(None) => match self.waiting {
@@ -484,24 +544,56 @@ impl<B: Send + 'static> StepOperator for PullFlatten<B> {
 }
 
 pub(super) struct PullSlidingWindow<B: Send + 'static> {
-    pub(super) child: Option<Box<dyn StepOperator>>,
-    pub(super) size: usize,
-    pub(super) buffer: VecDeque<B>,
-    pub(super) done: bool,
+    child: Option<Box<dyn StepOperator>>,
+    size: usize,
+    buffer: VecDeque<Charged<B>>,
+    done: bool,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
 }
 
 impl<B: Clone + Send + 'static> PullSlidingWindow<B> {
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        size: usize,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
+        Self {
+            child: Some(child),
+            size,
+            buffer: VecDeque::with_capacity(size),
+            done: false,
+            guard: ChargeGuard::new(budget),
+            sizer,
+        }
+    }
+
     fn advance(&mut self) -> StepAction {
         let mut windows = Vec::new();
+        let mut released = 0usize;
         while self.buffer.len() >= self.size {
-            let window: Vec<B> = self.buffer.iter().take(self.size).cloned().collect();
+            let window: Vec<B> = self
+                .buffer
+                .iter()
+                .take(self.size)
+                .map(|c| c.value.clone())
+                .collect();
             windows.push(window);
-            self.buffer.pop_front();
+            if let Some(popped) = self.buffer.pop_front() {
+                released = released.saturating_add(popped.bytes);
+            }
         }
+        self.guard.release(released);
         if !windows.is_empty() {
             return StepAction::Emit(Some(pack_chunk(windows)));
         }
         if self.done {
+            self.buffer.clear();
+            self.guard.release_all();
             StepAction::Emit(None)
         } else {
             StepAction::PullChild(0)
@@ -514,7 +606,12 @@ impl<B: Clone + Send + 'static> StepOperator for PullSlidingWindow<B> {
         match input {
             StepInput::Start => self.advance(),
             StepInput::Chunk(Some(chunk)) => {
-                self.buffer.extend(unpack_chunk::<B>(chunk));
+                if let Err(e) =
+                    self.guard
+                        .extend_queue(&mut self.buffer, unpack_chunk::<B>(chunk), &self.sizer)
+                {
+                    return StepAction::Fail(e);
+                }
                 self.advance()
             }
             StepInput::Chunk(None) => {
@@ -1367,17 +1464,29 @@ impl<B: Send + 'static, F: Fn(&B) -> Result<bool, PipeError> + Send + 'static> S
 pub(super) struct PullChunks<B> {
     child: Option<Box<dyn StepOperator>>,
     size: usize,
-    pending: VecDeque<B>,
+    pending: VecDeque<Charged<B>>,
     done: bool,
+    guard: ChargeGuard,
+    sizer: Sizer<B>,
 }
 
 impl<B: Send + 'static> PullChunks<B> {
-    pub(super) fn new(child: Box<dyn StepOperator>, size: usize) -> Self {
+    pub(super) fn new(
+        child: Box<dyn StepOperator>,
+        size: usize,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
         Self {
             child: Some(child),
             size,
             pending: VecDeque::new(),
             done: false,
+            guard: ChargeGuard::new(budget),
+            sizer,
         }
     }
 
@@ -1390,10 +1499,11 @@ impl<B: Send + 'static> PullChunks<B> {
         }
         let mut batches: Vec<Vec<B>> = Vec::with_capacity(self.pending.len() / self.size + 1);
         while self.pending.len() >= self.size {
-            batches.push(self.pending.drain(..self.size).collect());
+            batches.push(self.guard.drain_front(&mut self.pending, self.size));
         }
         if self.done && !self.pending.is_empty() {
-            batches.push(self.pending.drain(..).collect());
+            let remaining = self.pending.len();
+            batches.push(self.guard.drain_front(&mut self.pending, remaining));
         }
         StepAction::Emit(Some(pack_chunk(batches)))
     }
@@ -1404,7 +1514,13 @@ impl<B: Send + 'static> StepOperator for PullChunks<B> {
         match input {
             StepInput::Start => self.advance(),
             StepInput::Chunk(Some(chunk)) => {
-                self.pending.extend(unpack_chunk::<B>(chunk));
+                if let Err(e) = self.guard.extend_queue(
+                    &mut self.pending,
+                    unpack_chunk::<B>(chunk),
+                    &self.sizer,
+                ) {
+                    return StepAction::Fail(e);
+                }
                 self.advance()
             }
             StepInput::Chunk(None) => {
@@ -1690,9 +1806,10 @@ pub(super) struct PullEvalFlatMap<A: Send + 'static, B: Send + 'static, F> {
     child: Option<Box<dyn StepOperator>>,
     f: Arc<F>,
     current_sub: Option<Box<dyn StepOperator>>,
-    pending: VecDeque<A>,
+    pending: VecDeque<Charged<A>>,
     waiting: EvalFlatMapWait,
-    budget: Option<Arc<MemoryContext>>,
+    guard: ChargeGuard,
+    sizer: Sizer<A>,
     _marker: PhantomData<fn() -> B>,
 }
 
@@ -1702,13 +1819,18 @@ impl<A: Send + 'static, B: Send + 'static, F> PullEvalFlatMap<A, B, F> {
         f: Arc<F>,
         budget: Option<Arc<MemoryContext>>,
     ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<A>())
+            .unwrap_or(Sizer::SizeOf);
         Self {
             child: Some(child),
             f,
             current_sub: None,
             pending: VecDeque::new(),
             waiting: EvalFlatMapWait::Idle,
-            budget,
+            guard: ChargeGuard::new(budget),
+            sizer,
             _marker: PhantomData,
         }
     }
@@ -1724,7 +1846,7 @@ where
             self.waiting = EvalFlatMapWait::Sub;
             return StepAction::PushSub(sub);
         }
-        if let Some(item) = self.pending.pop_front() {
+        if let Some(item) = self.guard.pop_front(&mut self.pending) {
             self.waiting = EvalFlatMapWait::Awaiting;
             let f = Arc::clone(&self.f);
             return StepAction::Await(Box::pin(async move {
@@ -1752,7 +1874,14 @@ where
             }
             StepInput::Chunk(Some(chunk)) => match self.waiting {
                 EvalFlatMapWait::Child => {
-                    self.pending.extend(unpack_chunk::<A>(chunk));
+                    if let Err(e) = self.guard.extend_queue(
+                        &mut self.pending,
+                        unpack_chunk::<A>(chunk),
+                        &self.sizer,
+                    ) {
+                        self.waiting = EvalFlatMapWait::Idle;
+                        return StepAction::Fail(e);
+                    }
                     self.pull_next_source()
                 }
                 EvalFlatMapWait::Awaiting => {
@@ -1760,7 +1889,7 @@ where
                         .downcast::<Pipe<B>>()
                         .expect("eval_flat_map inner pipe type mismatch");
                     self.waiting = EvalFlatMapWait::Sub;
-                    StepAction::PushSub(pipe.into_step_with_budget(self.budget.clone()))
+                    StepAction::PushSub(pipe.into_step_with_budget(self.guard.context_cloned()))
                 }
                 EvalFlatMapWait::Sub | EvalFlatMapWait::Idle => unreachable!(),
             },

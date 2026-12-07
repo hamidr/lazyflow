@@ -5,7 +5,7 @@
 //! [`MemoryContext::with_vec_sizer`], and [`MemoryContext::with_pair_sizer`].
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -169,6 +169,10 @@ impl ChargeGuard {
         Self { ctx, charged: 0 }
     }
 
+    pub(crate) fn context_cloned(&self) -> Option<Arc<MemoryContext>> {
+        self.ctx.clone()
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
         self.ctx.is_some()
     }
@@ -228,6 +232,53 @@ impl ChargeGuard {
         let (value, bytes) = item.into_parts();
         self.release(bytes);
         value
+    }
+
+    pub(crate) fn extend_queue<T>(
+        &mut self,
+        queue: &mut VecDeque<Charged<T>>,
+        items: Vec<T>,
+        sizer: &Sizer<T>,
+    ) -> Result<(), PipeError> {
+        if self.ctx.is_none() {
+            queue.extend(items.into_iter().map(|v| Charged::new(v, 0)));
+            return Ok(());
+        }
+        match sizer {
+            Sizer::SizeOf => {
+                let elem_bytes = std::mem::size_of::<T>();
+                let total = items.len().saturating_mul(elem_bytes);
+                self.charge(total)?;
+                queue.extend(items.into_iter().map(|v| Charged::new(v, elem_bytes)));
+            }
+            Sizer::Custom(_) => {
+                for item in items {
+                    let charged = self.charge_item(item, sizer)?;
+                    queue.push_back(charged);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pop_front<T>(&mut self, queue: &mut VecDeque<Charged<T>>) -> Option<T> {
+        queue.pop_front().map(|item| self.release_item(item))
+    }
+
+    pub(crate) fn drain_front<T>(
+        &mut self,
+        queue: &mut VecDeque<Charged<T>>,
+        count: usize,
+    ) -> Vec<T> {
+        let mut out = Vec::with_capacity(count);
+        let mut released = 0usize;
+        for item in queue.drain(..count) {
+            let (value, bytes) = item.into_parts();
+            released = released.saturating_add(bytes);
+            out.push(value);
+        }
+        self.release(released);
+        out
     }
 }
 

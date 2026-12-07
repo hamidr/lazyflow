@@ -15,6 +15,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::budget::{ChargeGuard, Charged, MemoryContext, Sizer};
 use crate::operator::Operator;
 use crate::trampoline::{StepAction, StepInput, StepOperator, pack_chunk, unpack_chunk};
 
@@ -547,9 +548,10 @@ pub(crate) struct PullFlatMap<A: Send + 'static, B: Send + 'static, F> {
     child: Option<Box<dyn StepOperator>>,
     f: F,
     current_sub: Option<Box<dyn StepOperator>>,
-    pending: VecDeque<A>,
+    pending: VecDeque<Charged<A>>,
     waiting: FlatMapWait,
-    budget: Option<Arc<crate::budget::MemoryContext>>,
+    guard: ChargeGuard,
+    sizer: Sizer<A>,
     _marker: PhantomData<fn() -> B>,
 }
 
@@ -557,15 +559,20 @@ impl<A: Send + 'static, B: Send + 'static, F> PullFlatMap<A, B, F> {
     pub(crate) fn new(
         child: Box<dyn StepOperator>,
         f: F,
-        budget: Option<Arc<crate::budget::MemoryContext>>,
+        budget: Option<Arc<MemoryContext>>,
     ) -> Self {
+        let sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<A>())
+            .unwrap_or(Sizer::SizeOf);
         Self {
             child: Some(child),
             f,
             current_sub: None,
             pending: VecDeque::new(),
             waiting: FlatMapWait::Idle,
-            budget,
+            guard: ChargeGuard::new(budget),
+            sizer,
             _marker: PhantomData,
         }
     }
@@ -579,9 +586,11 @@ impl<A: Send + 'static, B: Send + 'static, F: Fn(A) -> crate::pipeline::Pipe<B> 
             self.waiting = FlatMapWait::Sub;
             return StepAction::PushSub(sub);
         }
-        if let Some(item) = self.pending.pop_front() {
+        if let Some(item) = self.guard.pop_front(&mut self.pending) {
             self.waiting = FlatMapWait::Sub;
-            return StepAction::PushSub((self.f)(item).into_step_with_budget(self.budget.clone()));
+            return StepAction::PushSub(
+                (self.f)(item).into_step_with_budget(self.guard.context_cloned()),
+            );
         }
         self.waiting = FlatMapWait::Child;
         StepAction::PullChild(0)
@@ -601,7 +610,14 @@ impl<A: Send + 'static, B: Send + 'static, F: Fn(A) -> crate::pipeline::Pipe<B> 
             }
             StepInput::Chunk(Some(chunk)) => {
                 debug_assert!(self.waiting == FlatMapWait::Child);
-                self.pending.extend(unpack_chunk::<A>(chunk));
+                if let Err(e) = self.guard.extend_queue(
+                    &mut self.pending,
+                    unpack_chunk::<A>(chunk),
+                    &self.sizer,
+                ) {
+                    self.waiting = FlatMapWait::Idle;
+                    return StepAction::Fail(e);
+                }
                 self.pull_next_source()
             }
             StepInput::Chunk(None) => match self.waiting {
@@ -927,15 +943,30 @@ impl<A: Send + 'static, B: Send + 'static> StepOperator for PullPipe<A, B> {
 pub(crate) struct PullZip<A: Send + 'static, B: Send + 'static> {
     left: Option<Box<dyn StepOperator>>,
     right: Option<Box<dyn StepOperator>>,
-    left_buf: VecDeque<A>,
-    right_buf: VecDeque<B>,
+    left_buf: VecDeque<Charged<A>>,
+    right_buf: VecDeque<Charged<B>>,
     left_done: bool,
     right_done: bool,
     pulling_side: u8,
+    guard: ChargeGuard,
+    left_sizer: Sizer<A>,
+    right_sizer: Sizer<B>,
 }
 
 impl<A: Send + 'static, B: Send + 'static> PullZip<A, B> {
-    pub(crate) fn new(left: Box<dyn StepOperator>, right: Box<dyn StepOperator>) -> Self {
+    pub(crate) fn new(
+        left: Box<dyn StepOperator>,
+        right: Box<dyn StepOperator>,
+        budget: Option<Arc<MemoryContext>>,
+    ) -> Self {
+        let left_sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<A>())
+            .unwrap_or(Sizer::SizeOf);
+        let right_sizer = budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
         Self {
             left: Some(left),
             right: Some(right),
@@ -944,6 +975,9 @@ impl<A: Send + 'static, B: Send + 'static> PullZip<A, B> {
             left_done: false,
             right_done: false,
             pulling_side: 0,
+            guard: ChargeGuard::new(budget),
+            left_sizer,
+            right_sizer,
         }
     }
 
@@ -958,13 +992,24 @@ impl<A: Send + 'static, B: Send + 'static> PullZip<A, B> {
         }
         let len = self.left_buf.len().min(self.right_buf.len());
         if len == 0 {
+            self.left_buf.clear();
+            self.right_buf.clear();
+            self.guard.release_all();
             return StepAction::Emit(None);
         }
+        let mut released = 0usize;
         let pairs: Vec<(A, B)> = self
             .left_buf
             .drain(..len)
             .zip(self.right_buf.drain(..len))
+            .map(|(a, b)| {
+                let (av, ab) = a.into_parts();
+                let (bv, bb) = b.into_parts();
+                released = released.saturating_add(ab).saturating_add(bb);
+                (av, bv)
+            })
             .collect();
+        self.guard.release(released);
         StepAction::Emit(Some(pack_chunk(pairs)))
     }
 }
@@ -974,10 +1019,21 @@ impl<A: Send + 'static, B: Send + 'static> StepOperator for PullZip<A, B> {
         match input {
             StepInput::Start => self.advance(),
             StepInput::Chunk(Some(chunk)) => {
-                if self.pulling_side == 0 {
-                    self.left_buf.extend(unpack_chunk::<A>(chunk));
+                let res = if self.pulling_side == 0 {
+                    self.guard.extend_queue(
+                        &mut self.left_buf,
+                        unpack_chunk::<A>(chunk),
+                        &self.left_sizer,
+                    )
                 } else {
-                    self.right_buf.extend(unpack_chunk::<B>(chunk));
+                    self.guard.extend_queue(
+                        &mut self.right_buf,
+                        unpack_chunk::<B>(chunk),
+                        &self.right_sizer,
+                    )
+                };
+                if let Err(e) = res {
+                    return StepAction::Fail(e);
                 }
                 self.advance()
             }
