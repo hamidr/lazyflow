@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 001
 
-**Next ADR number:** 007
+**Next ADR number:** 008
 
 ## ADRs
 
@@ -18,3 +18,4 @@ document, then regenerate.
 | [ADR-004](ADR-004-grpc-server-handler.md) | gRPC Server Handler | accepted | -- | ADR-003 | Server builder shipped 2026-09-30 (Phase 1); Phase 2 service macro deferred |  |
 | [ADR-005](ADR-005-cooperative-budget-in-drive-loops.md) | Cooperative Budget in Pull Drive Loops | implemented | 13/13 | -- | One consume_budget helper in drive loops replaces YIELD_AFTER_EMPTY; stops starvation on ready sources |  |
 | [ADR-006](ADR-006-trampoline-pull-execution.md) | Trampoline Pull Execution and Iterative Pipeline Graph | implemented | 8/8 | ADR-005 | Replace recursive pull futures and closure factories with an iterative plan graph and heap-stack trampoline |  |
+| [ADR-007](ADR-007-operator-memory-budgets.md) | Shared Operator Memory Budgets in Pull Pipelines | proposed | -- | ADR-006 | Propagate an optional shared MemoryBudget through PlanNode so buffering operators charge and release heap bytes |  |
