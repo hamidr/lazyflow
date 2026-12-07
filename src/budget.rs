@@ -3,6 +3,93 @@
 //! Embedders implement [`MemoryBudget`] and wrap it in a [`MemoryContext`]
 //! with optional per-type sizers registered via [`MemoryContext::with_sizer`],
 //! [`MemoryContext::with_vec_sizer`], and [`MemoryContext::with_pair_sizer`].
+//! Attach the context at the outermost point before execution with
+//! [`Pipe::with_memory_budget`](crate::pipeline::Pipe::with_memory_budget).
+//!
+//! # Attachment and scoping
+//!
+//! - **Outermost attachment:** `with_memory_budget` propagates top-down during
+//!   materialization to all upstream buffering operators, dynamic inner pipes
+//!   (`flat_map`, `switch_map`, `par_join`, `retry`, `fixpoint`, etc.), and
+//!   terminal `collect`.
+//! - **Outer-wins scoping:** If an inner sub-pipeline attaches its own
+//!   `with_memory_budget` while an outer budget is active, the outer budget
+//!   wins and the inner override is ignored. This prevents a tenant pipeline
+//!   from escaping a host arena cap.
+//! - **Unregistered types:** Any element type without a registered sizer falls
+//!   back to `std::mem::size_of::<T>()`. Register `.with_vec_sizer::<T>()` or
+//!   `.with_pair_sizer::<A, B>()` after registering custom sizers for `T`, `A`,
+//!   or `B` when `Vec<T>` or `(A, B)` flow into downstream buffers.
+//!
+//! # Example
+//!
+//! ```
+//! use std::sync::Arc;
+//! use std::sync::atomic::{AtomicUsize, Ordering};
+//! use lazyflow::prelude::*;
+//!
+//! struct AtomicBudget {
+//!     cap: usize,
+//!     used: AtomicUsize,
+//! }
+//!
+//! impl AtomicBudget {
+//!     fn new(cap: usize) -> Arc<Self> {
+//!         Arc::new(Self {
+//!             cap,
+//!             used: AtomicUsize::new(0),
+//!         })
+//!     }
+//!
+//!     fn used(&self) -> usize {
+//!         self.used.load(Ordering::SeqCst)
+//!     }
+//! }
+//!
+//! impl MemoryBudget for AtomicBudget {
+//!     fn charge(&self, bytes: usize) -> Result<(), MemoryExceeded> {
+//!         loop {
+//!             let current = self.used.load(Ordering::SeqCst);
+//!             let next = current.checked_add(bytes).ok_or(MemoryExceeded)?;
+//!             if next > self.cap {
+//!                 return Err(MemoryExceeded);
+//!             }
+//!             if self
+//!                 .used
+//!                 .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
+//!                 .is_ok()
+//!             {
+//!                 return Ok(());
+//!             }
+//!         }
+//!     }
+//!
+//!     fn release(&self, bytes: usize) {
+//!         self.used.fetch_sub(bytes, Ordering::SeqCst);
+//!     }
+//! }
+//!
+//! # tokio::runtime::Runtime::new().unwrap().block_on(async {
+//! let budget = AtomicBudget::new(256);
+//! let ctx = Arc::new(
+//!     MemoryContext::new(Arc::clone(&budget) as Arc<dyn MemoryBudget>)
+//!         .with_sizer::<String>(|s| std::mem::size_of::<String>() + s.capacity())
+//!         .with_vec_sizer::<String>()
+//!         .with_pair_sizer::<String, String>(),
+//! );
+//!
+//! let items: Vec<String> = (0..10).map(|_| "x".repeat(64)).collect();
+//! let err = Pipe::from_iter(items)
+//!     .chunks(4)
+//!     .with_memory_budget(Arc::clone(&ctx))
+//!     .collect()
+//!     .await
+//!     .unwrap_err();
+//!
+//! assert!(matches!(err, PipeError::MemoryExceeded));
+//! assert_eq!(budget.used(), 0);
+//! # });
+//! ```
 
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};

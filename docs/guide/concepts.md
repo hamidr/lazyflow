@@ -25,6 +25,7 @@
 | `Topic<B>` | Pub/sub broadcast to multiple subscribers. |
 | `Signal<B>` | Reactive state: holds current value, emits changes. |
 | `CancelToken` | Cooperative cancellation for graceful shutdown. |
+| `MemoryBudget` / `MemoryContext` | Opt-in shared memory accounting with per-type sizers for buffering operators and `collect`. |
 
 ## Clone and reuse
 

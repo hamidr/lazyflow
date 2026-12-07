@@ -91,10 +91,71 @@ impl<B: Send + 'static> Pipe<B> {
 
     /// Attach a shared [`MemoryContext`] to this pipeline.
     ///
-    /// When the pipeline is materialized, `ctx` propagates top-down to all
-    /// upstream buffering operators, dynamic inner pipes, and terminal
-    /// accumulators. If an outer `with_memory_budget` is already active, the
-    /// outer budget wins and inner overrides are ignored.
+    /// Attach this at the outermost point before calling a terminal. When the
+    /// pipeline is materialized, `ctx` propagates top-down to all upstream
+    /// buffering operators, dynamic inner pipes (`flat_map`, `switch_map`,
+    /// `par_join`, `retry`, `fixpoint`, etc.), and terminal `collect`.
+    ///
+    /// **Outer-wins scoping:** If an inner sub-pipeline attaches its own
+    /// `with_memory_budget` while an outer budget is already active, the outer
+    /// budget wins and the inner override is ignored. This lets a multi-tenant
+    /// host enforce one shared cap over untrusted sub-pipelines.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    /// use lazyflow::prelude::*;
+    ///
+    /// struct CapBudget {
+    ///     cap: usize,
+    ///     used: AtomicUsize,
+    /// }
+    ///
+    /// impl MemoryBudget for CapBudget {
+    ///     fn charge(&self, bytes: usize) -> Result<(), MemoryExceeded> {
+    ///         loop {
+    ///             let cur = self.used.load(Ordering::SeqCst);
+    ///             let next = cur.checked_add(bytes).ok_or(MemoryExceeded)?;
+    ///             if next > self.cap {
+    ///                 return Err(MemoryExceeded);
+    ///             }
+    ///             if self
+    ///                 .used
+    ///                 .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+    ///                 .is_ok()
+    ///             {
+    ///                 return Ok(());
+    ///             }
+    ///         }
+    ///     }
+    ///
+    ///     fn release(&self, bytes: usize) {
+    ///         self.used.fetch_sub(bytes, Ordering::SeqCst);
+    ///     }
+    /// }
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let outer = Arc::new(CapBudget { cap: 64, used: AtomicUsize::new(0) });
+    /// let inner = Arc::new(CapBudget { cap: usize::MAX, used: AtomicUsize::new(0) });
+    ///
+    /// let outer_ctx = Arc::new(MemoryContext::new(outer.clone()));
+    /// let inner_ctx = Arc::new(MemoryContext::new(inner));
+    ///
+    /// // Outer budget wins over the inner unlimited budget.
+    /// let err = Pipe::from_iter(0u64..32)
+    ///     .chunks(16)
+    ///     .with_memory_budget(inner_ctx)
+    ///     .with_memory_budget(outer_ctx)
+    ///     .collect()
+    ///     .await
+    ///     .unwrap_err();
+    ///
+    /// assert!(matches!(err, PipeError::MemoryExceeded));
+    /// assert_eq!(outer.used.load(Ordering::SeqCst), 0);
+    /// # });
+    /// ```
     pub fn with_memory_budget(self, ctx: Arc<MemoryContext>) -> Self {
         Self::from_plan(PlanNode::with_budget(self.plan, ctx))
     }

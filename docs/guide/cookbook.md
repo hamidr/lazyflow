@@ -48,3 +48,30 @@ let pipeline = normalize.and_then(clip);
 
 let result = Pipe::from_iter(values).apply(&pipeline).collect().await?;
 ```
+
+## Shared memory budgets
+
+Implement `MemoryBudget` once, wrap it in `Arc<MemoryContext>` with custom
+sizers for heap-owning types, and attach it at the outermost point before
+running concurrent pipelines. An outer `with_memory_budget` always wins over
+inner overrides.
+
+```rust
+let ctx = Arc::new(
+    MemoryContext::new(arena_budget)
+        .with_sizer::<String>(|s| std::mem::size_of::<String>() + s.capacity())
+        .with_vec_sizer::<String>()
+        .with_pair_sizer::<String, String>(),
+);
+
+let result = Pipe::from_iter(records)
+    .chunks(64)
+    .prefetch(4)
+    .with_memory_budget(Arc::clone(&ctx))
+    .collect()
+    .await;
+
+if let Err(PipeError::MemoryExceeded) = result {
+    // All buffered bytes are automatically released on error, cancellation, or drop.
+}
+```

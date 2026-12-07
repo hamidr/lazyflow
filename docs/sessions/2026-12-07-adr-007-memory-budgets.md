@@ -12,7 +12,8 @@ Origin: [ADR-007](../ADR-007-operator-memory-budgets.md)
   result: merged [ADR-007 T4], 60/60 tests in tests/memory_budget.rs + full workspace checks pass
 - [x] S5 done p1 work required ADR-007 T5 Budget Phase 2 channel-backed operators with ChargedChunk and channel RAII tests (after: S2)
   result: merged [ADR-007 T5], 39/39 tests in tests/memory_budget_channels.rs + full workspace checks pass
-- [ ] S6 running p1 work required ADR-007 T6 Add concurrent shared-arena chaos tests and public docs (after: S3, S4, S5)
+- [x] S6 done p1 work required ADR-007 T6 Add concurrent shared-arena chaos tests and public docs (after: S3, S4, S5)
+  result: merged [ADR-007 T6], 4/4 concurrent/chaos tests + runnable doc-tests + README/guide docs pass
 - [x] S7 done p1 gate required ADR-007 G1 Run cargo test memory_budget (after: S3, S4)
   result: cargo test memory_budget -> 60 passed; 0 failed (wrapped tests/memory_budget.rs in mod memory_budget)
 - [x] S8 done p1 gate required ADR-007 G2 Run cargo test memory_budget_channels (after: S5)

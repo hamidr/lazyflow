@@ -29,6 +29,8 @@ assert_eq!(result, vec![20, 40, 60]);
 - **Typed.** `.map()` and `.flat_map()` change the element type, checked at
   compile time.
 - **Stack-safe.** Thousands of nested stages run in O(1) OS stack depth.
+- **Memory-budgeted.** Opt-in shared `MemoryBudget` bounds buffering operators
+  and `collect` across concurrent pipelines with RAII release.
 
 ## Install
 

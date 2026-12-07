@@ -53,6 +53,7 @@ Every method below is on `Pipe<B>` unless noted. Full signatures are on
 | `fold_collect(f)` / `try_fold_collect(f)` | Drain, transform the whole buffer, re-emit |
 | `on_finalize(f)` | Cleanup on completion/error/drop |
 | `with_cancel(token)` | Stop on `CancelToken` signal |
+| `with_memory_budget(ctx)` | Attach a shared `Arc<MemoryContext>` (outermost attachment; outer budget wins over inner overrides) |
 | `meter_with(name, cb)` | Observability hook |
 
 ## Async operators
@@ -100,10 +101,11 @@ Every method below is on `Pipe<B>` unless noted. Full signatures are on
 | `retry(factory, max)` | Retry from scratch on error |
 
 `PipeError` variants: `Io`, `Closed`, `RetryExhausted`, `Timeout`,
-`Panicked(msg)` (a spawned task panicked, so the pipe fails instead of ending
-short), and `Custom` (construct with `PipeError::custom`, recover with
-`downcast_ref` / `downcast`). Fan-out branches and `concurrently` keep the
-source's variant.
+`MemoryExceeded` (a buffering operator or `collect` exceeded the attached
+`MemoryBudget`), `Panicked(msg)` (a spawned task panicked, so the pipe fails
+instead of ending short), and `Custom` (construct with `PipeError::custom`,
+recover with `downcast_ref` / `downcast`). Fan-out branches and `concurrently`
+keep the source's variant.
 
 ## Terminals
 
