@@ -1,7 +1,7 @@
 ---
 id: ADR-007
 title: Shared Operator Memory Budgets in Pull Pipelines
-status: implementing
+status: implemented
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Propagate an optional shared MemoryBudget through PlanNode so buffering operators charge and release heap bytes
@@ -221,6 +221,6 @@ if it runs at least one test.
 - [x] T6 Add concurrent shared-arena chaos tests (`memory_budget_concurrent`) and update public rustdoc / guide docs for memory budgets (after: T3, T4, T5)
 - [x] G1 Phase 1 unit and RAII release: `cargo test memory_budget` runs at least one test and passes (after: T3, T4)
 - [x] G2 Phase 2 channel-backed operators: `cargo test memory_budget_channels` runs at least one test and passes (after: T5)
-- [ ] G3 Concurrent shared arena and chaos check: `cargo test memory_budget_concurrent` runs at least one test and passes (after: T6)
-- [ ] G4 No-budget regression check: `cargo test --all-targets` passes cleanly (after: T6)
-- [ ] G5 Static checks and full CI gate: `scripts/gate.sh` passes cleanly (after: G1, G2, G3, G4)
+- [x] G3 Concurrent shared arena and chaos check: `cargo test memory_budget_concurrent` runs at least one test and passes (after: T6)
+- [x] G4 No-budget regression check: `cargo test --all-targets` passes cleanly (after: T6)
+- [x] G5 Static checks and full CI gate: `scripts/gate.sh` passes cleanly (after: G1, G2, G3, G4)

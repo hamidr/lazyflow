@@ -18,7 +18,11 @@ Origin: [ADR-007](../ADR-007-operator-memory-budgets.md)
   result: cargo test memory_budget -> 60 passed; 0 failed (wrapped tests/memory_budget.rs in mod memory_budget)
 - [x] S8 done p1 gate required ADR-007 G2 Run cargo test memory_budget_channels (after: S5)
   result: cargo test memory_budget_channels -> 39 passed; 0 failed; finished in 2.19s
-- [ ] S9 pending p1 gate required ADR-007 G3 Run cargo test memory_budget_concurrent (after: S6)
-- [ ] S10 pending p1 gate required ADR-007 G4 Run cargo test --all-targets (after: S6)
-- [ ] S11 pending p1 gate required ADR-007 G5 Run scripts/gate.sh (after: S7, S8, S9, S10)
-- [ ] S12 pending p1 status required ADR-007 implemented Set ADR-007 status to implemented after review and gates pass (after: S11)
+- [x] S9 done p1 gate required ADR-007 G3 Run cargo test memory_budget_concurrent (after: S6)
+  result: cargo test memory_budget_concurrent -> 4 passed; 0 failed
+- [x] S10 done p1 gate required ADR-007 G4 Run cargo test --all-targets (after: S6)
+  result: cargo test --all-targets -> all unit, integration, and bench tests passed
+- [x] S11 done p1 gate required ADR-007 G5 Run scripts/gate.sh (after: S7, S8, S9, S10)
+  result: scripts/gate.sh -> tests: 635 passed, 0 failed, 36 ignored; gate: ok
+- [x] S12 done p1 status required ADR-007 implemented Set ADR-007 status to implemented after review and gates pass (after: S11)
+  result: status set to implemented, docmeta-check clean, TRACKER.md updated
