@@ -80,6 +80,7 @@ pub fn to_stream_buffered<T: Send + 'static>(pipe: Pipe<T>, buffer_size: usize) 
 /// - `PipeError::Closed` -> `Status::cancelled`
 /// - `PipeError::RetryExhausted` -> `Status::unavailable`
 /// - `PipeError::Timeout` -> `Status::deadline_exceeded`
+/// - `PipeError::MemoryExceeded` -> `Status::resource_exhausted`
 /// - `PipeError::Panicked` -> `Status::internal`
 /// - `PipeError::Custom` containing a `tonic::Status` -> unwrapped as-is
 /// - `PipeError::Custom` (other) -> `Status::internal`
@@ -89,6 +90,7 @@ pub fn pipe_error_to_status(err: PipeError) -> tonic::Status {
         PipeError::Closed => tonic::Status::cancelled("pipe closed"),
         PipeError::RetryExhausted => tonic::Status::unavailable("retry exhausted"),
         PipeError::Timeout => tonic::Status::deadline_exceeded("timeout"),
+        PipeError::MemoryExceeded => tonic::Status::resource_exhausted("memory budget exceeded"),
         e @ PipeError::Panicked(_) => tonic::Status::internal(e.to_string()),
         PipeError::Custom(e) => match e.downcast::<tonic::Status>() {
             Ok(status) => *status,

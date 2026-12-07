@@ -35,6 +35,7 @@
 //! }
 //! ```
 
+pub mod budget;
 pub mod cancel;
 pub mod channel;
 pub mod io;
@@ -51,6 +52,7 @@ pub mod topic;
 pub(crate) mod trampoline;
 pub mod transform;
 
+pub use budget::{MemoryBudget, MemoryContext, MemoryExceeded};
 pub use lazyflow_macros::{operator, pipe_fn, pull_operator};
 pub use operator::PipeResult;
 
@@ -116,6 +118,7 @@ macro_rules! pipe_gen_once {
 
 pub mod prelude {
     //! Re-exports for convenience.
+    pub use crate::budget::{MemoryBudget, MemoryContext, MemoryExceeded};
     pub use crate::cancel::CancelToken;
     pub use crate::channel::{Receiver, Sender, bounded};
     pub use crate::operator::{Operator, PinFut};

@@ -33,6 +33,8 @@ pub enum PipeError {
     RetryExhausted,
     /// A pull took longer than its [`timeout`](crate::pipeline::Pipe::timeout).
     Timeout,
+    /// Operator memory budget was exceeded.
+    MemoryExceeded,
     /// A task running part of the pipe panicked; carries the panic message.
     /// Without it the task's channel would close as at a normal end of
     /// stream and the pipe would end short instead of failing.
@@ -74,6 +76,7 @@ impl std::fmt::Display for PipeError {
             PipeError::Closed => write!(f, "channel closed"),
             PipeError::RetryExhausted => write!(f, "retry exhausted"),
             PipeError::Timeout => write!(f, "timeout"),
+            PipeError::MemoryExceeded => write!(f, "memory budget exceeded"),
             PipeError::Panicked(msg) => write!(f, "task panicked: {msg}"),
             PipeError::Custom(e) => write!(f, "{e}"),
         }
@@ -87,6 +90,12 @@ impl std::error::Error for PipeError {
             PipeError::Custom(e) => Some(&**e),
             _ => None,
         }
+    }
+}
+
+impl From<crate::budget::MemoryExceeded> for PipeError {
+    fn from(_: crate::budget::MemoryExceeded) -> Self {
+        PipeError::MemoryExceeded
     }
 }
 

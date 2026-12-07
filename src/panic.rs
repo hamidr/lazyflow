@@ -50,6 +50,7 @@ impl SharedError {
             PipeError::Closed => PipeError::Closed,
             PipeError::RetryExhausted => PipeError::RetryExhausted,
             PipeError::Timeout => PipeError::Timeout,
+            PipeError::MemoryExceeded => PipeError::MemoryExceeded,
             PipeError::Panicked(msg) => PipeError::Panicked(msg.clone()),
             PipeError::Io(_) | PipeError::Custom(_) => PipeError::Custom(Box::new(self)),
         }

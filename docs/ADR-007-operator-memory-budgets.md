@@ -213,7 +213,7 @@ if it runs at least one test.
 
 ## Tasks
 
-- [ ] T1 Add `src/budget.rs` (`MemoryExceeded`, `MemoryBudget`, `MemoryContext` with `.with_sizer`, `.with_vec_sizer`, `.with_pair_sizer`, `sizer_for`, `ChargeGuard`, `Charged<T>`, `ChargedChunk<B>`) and `PipeError::MemoryExceeded`
+- [x] T1 Add `src/budget.rs` (`MemoryExceeded`, `MemoryBudget`, `MemoryContext` with `.with_sizer`, `.with_vec_sizer`, `.with_pair_sizer`, `sizer_for`, `ChargeGuard`, `Charged<T>`, `ChargedChunk<B>`) and `PipeError::MemoryExceeded`
 - [ ] T2 Add `PlanNode::WithBudget` (outer-wins, `BuildTask::PopBudget`, `take_children`), `MaterializeCtx`, `Pipe::with_memory_budget`, `PullDriver` root budget, and propagate `ctx` through all 10 dynamic inner-pipe materialization sites (after: T1)
 - [ ] T3 Budget Phase 1 pull-only queue operators (`chunks`, `sliding_window`, `zip`, `interleave`, `flat_map`, `eval_flat_map`, `flatten`, `throttle`) with `ChargeGuard` / `Charged<T>` and RAII tests (after: T2)
 - [ ] T4 Budget Phase 1 accumulating/blocking operators (`collect`, `fold_collect` / `try_fold_collect`, `top_n`, `group_adjacent_by`, `fixpoint`) and promote `distinct` / `distinct_by` to fallible `StepOperator`s with RAII tests (after: T2)

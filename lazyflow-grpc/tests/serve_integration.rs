@@ -347,3 +347,10 @@ fn a_panic_maps_to_internal_naming_it() {
     assert_eq!(status.code(), tonic::Code::Internal);
     assert!(status.message().contains("boom"), "{}", status.message());
 }
+
+#[test]
+fn a_memory_exceeded_maps_to_resource_exhausted() {
+    let status =
+        lazyflow_grpc::serve::pipe_error_to_status(lazyflow::pull::PipeError::MemoryExceeded);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+}
