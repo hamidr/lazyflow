@@ -4,7 +4,7 @@ Origin: [ADR-007](../ADR-007-operator-memory-budgets.md)
 
 - [x] S1 done p1 work required ADR-007 T1 Add src/budget.rs and PipeError::MemoryExceeded
   result: merged [ADR-007 T1], 15/15 budget unit tests + 14/14 lazyflow-grpc tests + clippy/doc pass
-- [ ] S2 pending p1 work required ADR-007 T2 Add PlanNode::WithBudget, MaterializeCtx, PullDriver root budget, and inner-pipe propagation (after: S1)
+- [ ] S2 running p1 work required ADR-007 T2 Add PlanNode::WithBudget, MaterializeCtx, PullDriver root budget, and inner-pipe propagation (after: S1)
 - [ ] S3 pending p1 work required ADR-007 T3 Budget Phase 1 pull-only queue operators with ChargeGuard and RAII tests (after: S2)
 - [ ] S4 pending p1 work required ADR-007 T4 Budget Phase 1 accumulating/blocking operators and promote distinct/distinct_by with RAII tests (after: S2)
 - [ ] S5 pending p1 work required ADR-007 T5 Budget Phase 2 channel-backed operators with ChargedChunk and channel RAII tests (after: S2)
