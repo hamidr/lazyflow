@@ -1,7 +1,7 @@
 ---
 id: ADR-007
 title: Shared Operator Memory Budgets in Pull Pipelines
-status: proposed
+status: accepted
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Propagate an optional shared MemoryBudget through PlanNode so buffering operators charge and release heap bytes
