@@ -6,6 +6,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-07
+
+### Added
+- **lazyflow**: opt-in shared operator memory budgets (`MemoryBudget`,
+  `MemoryContext`, `MemoryExceeded`, `Pipe::with_memory_budget`) propagated
+  top-down through `PlanNode` materialization and dynamic inner pipes without
+  changing `Pipe<B>` element bounds (ADR-007).
+- **lazyflow**: `TypeId`-indexed sizers (`.with_sizer`, `.with_vec_sizer`,
+  `.with_pair_sizer`) resolved once at materialization time, outer-wins
+  multi-tenant budget scoping, and RAII byte accounting across Phase 1 pull
+  operators (`chunks`, `sliding_window`, `zip`, `interleave`, `flat_map`,
+  `eval_flat_map`, `flatten`, `throttle`, `collect`, `fold_collect`,
+  `try_fold_collect`, `top_n`, `distinct`, `distinct_by`, `group_adjacent_by`,
+  `fixpoint`) and Phase 2 channel-backed operators (`prefetch`, `merge`,
+  `broadcast`, `broadcast_through`, `partition`, `chunks_timeout`, `debounce`,
+  `switch_map`, `par_eval_map`, `par_eval_map_unordered`, `par_join`,
+  `par_join_unbounded`).
+- **lazyflow-grpc**: map `PipeError::MemoryExceeded` to
+  `tonic::Status::resource_exhausted` in `pipe_error_to_status`.
+
+### Breaking
+- **lazyflow**: added `PipeError::MemoryExceeded` variant (requires handling in
+  exhaustive `match` arms on `PipeError`).
+
 ## [0.14.5] - 2026-12-06
 
 ### Added
