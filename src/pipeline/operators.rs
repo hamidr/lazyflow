@@ -3,6 +3,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::budget::{ChargedChunk, Sizer};
 use crate::operator::Operator;
 use crate::pull::{
     PullAndThen, PullDrop, PullFilter, PullFlatMap, PullMap, PullPipe, PullScan, PullTake, PullTap,
@@ -200,10 +201,14 @@ impl<B: Send + 'static> Pipe<B> {
         let f = Arc::new(f);
         Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
             let (out_tx, out_rx) =
-                tokio::sync::mpsc::channel::<Result<Vec<C>, crate::pull::PipeError>>(2);
+                tokio::sync::mpsc::channel::<Result<ChargedChunk<C>, crate::pull::PipeError>>(2);
             let mut outer = PullDriver::<B>::new(child);
             let f = Arc::clone(&f);
             let budget = mctx.budget_cloned();
+            let sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<C>())
+                .unwrap_or(Sizer::SizeOf);
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -224,12 +229,18 @@ impl<B: Send + 'static> Pipe<B> {
                                     let inner = f(item);
                                     let tx = out_tx.clone();
                                     let inner_budget = budget.clone();
+                                    let inner_sizer = sizer.clone();
                                     let h = tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
                                             let mut driver =
-                                                inner.into_driver_with_budget(inner_budget);
-                                            super::concurrency::drain_to_channel(&mut driver, &tx)
-                                                .await;
+                                                inner.into_driver_with_budget(inner_budget.clone());
+                                            super::concurrency::drain_to_channel(
+                                                &mut driver,
+                                                &tx,
+                                                inner_budget,
+                                                &inner_sizer,
+                                            )
+                                            .await;
                                         })
                                         .await;
                                     });
@@ -249,7 +260,7 @@ impl<B: Send + 'static> Pipe<B> {
             });
 
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::ChunkResultReceiver::new(out_rx, handle.abort_handle()),
+                crate::channel::ChargedChunkReceiver::new(out_rx, handle.abort_handle()),
             )))
         })
     }

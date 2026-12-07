@@ -1,5 +1,8 @@
 //! Time-based operators: timeout, throttle, debounce, chunks_timeout.
 
+use std::collections::VecDeque;
+
+use crate::budget::{ChargeGuard, Charged, ChargedItem, Sizer};
 use crate::trampoline::{ExternalPullStep, PullDriver};
 
 use super::Pipe;
@@ -47,14 +50,20 @@ impl<B: Send + 'static> Pipe<B> {
     /// source it is emitted at once. Emitting does not cancel an in-flight
     /// upstream pull. Spawns a background task at materialization.
     pub fn debounce(self, duration: std::time::Duration) -> Self {
-        Self::from_unary(self.plan, move |child| {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<B, crate::pull::PipeError>>(1);
+        Self::from_unary_with_ctx(self.plan, move |child, mctx| {
+            let (tx, rx) =
+                tokio::sync::mpsc::channel::<Result<ChargedItem<B>, crate::pull::PipeError>>(1);
             let mut root = PullDriver::<B>::new(child);
+            let budget = mctx.budget_cloned();
+            let sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
 
             let handle = tokio::spawn(async move {
                 let report_tx = tx.clone();
                 crate::panic::report_panic(&report_tx, async move {
-                    let mut latest: Option<B> = None;
+                    let mut latest: Option<ChargedItem<B>> = None;
 
                     loop {
                         let next_chunk = root.next_chunk();
@@ -79,7 +88,14 @@ impl<B: Send + 'static> Pipe<B> {
                         match result {
                             Ok(Some(chunk)) => {
                                 if let Some(item) = chunk.into_iter().last() {
-                                    latest = Some(item);
+                                    drop(latest.take());
+                                    match ChargedItem::charge(item, budget.clone(), &sizer) {
+                                        Ok(charged) => latest = Some(charged),
+                                        Err(e) => {
+                                            let _ = tx.send(Err(e)).await;
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                             Ok(None) => {
@@ -102,7 +118,7 @@ impl<B: Send + 'static> Pipe<B> {
             });
 
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::TaskResultReceiver::new(rx, handle.abort_handle()),
+                crate::channel::ChargedItemReceiver::new(rx, handle.abort_handle()),
             )))
         })
     }
@@ -115,19 +131,27 @@ impl<B: Send + 'static> Pipe<B> {
     /// pull. Spawns a background task at materialization.
     pub fn chunks_timeout(self, max_size: usize, timeout: std::time::Duration) -> Pipe<Vec<B>> {
         let max_size = max_size.max(1);
-        Pipe::from_unary(self.plan, move |child| {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, crate::pull::PipeError>>(2);
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            let (tx, rx) = tokio::sync::mpsc::channel::<
+                Result<ChargedItem<Vec<B>>, crate::pull::PipeError>,
+            >(2);
             let mut root = PullDriver::<B>::new(child);
+            let budget = mctx.budget_cloned();
+            let sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
             let handle = tokio::spawn(async move {
                 let report_tx = tx.clone();
                 crate::panic::report_panic(&report_tx, async move {
-                    let mut batch = Vec::with_capacity(max_size);
+                    let mut guard = ChargeGuard::new(budget);
+                    let mut batch: VecDeque<Charged<B>> = VecDeque::with_capacity(max_size);
                     let deadline = tokio::time::sleep(timeout);
                     tokio::pin!(deadline);
 
                     loop {
                         while batch.len() >= max_size {
-                            let ready = batch.drain(..max_size).collect();
+                            let ready = guard.transfer_front(&mut batch, max_size);
                             if tx.send(Ok(ready)).await.is_err() {
                                 return;
                             }
@@ -141,10 +165,11 @@ impl<B: Send + 'static> Pipe<B> {
                                 result = &mut next_chunk => break result,
                                 _ = &mut deadline => {
                                     if !batch.is_empty() {
-                                        if tx.send(Ok(std::mem::take(&mut batch))).await.is_err() {
+                                        let len = batch.len();
+                                        let ready = guard.transfer_front(&mut batch, len);
+                                        if tx.send(Ok(ready)).await.is_err() {
                                             return;
                                         }
-                                        batch = Vec::with_capacity(max_size);
                                     }
                                     deadline.set(tokio::time::sleep(timeout));
                                 }
@@ -152,16 +177,27 @@ impl<B: Send + 'static> Pipe<B> {
                         };
 
                         match result {
-                            Ok(Some(chunk)) => batch.extend(chunk),
+                            Ok(Some(chunk)) => {
+                                if let Err(e) = guard.extend_queue(&mut batch, chunk, &sizer) {
+                                    batch.clear();
+                                    guard.release_all();
+                                    let _ = tx.send(Err(e)).await;
+                                    return;
+                                }
+                            }
                             Ok(None) => {
                                 if !batch.is_empty() {
-                                    let _ = tx.send(Ok(std::mem::take(&mut batch))).await;
+                                    let len = batch.len();
+                                    let ready = guard.transfer_front(&mut batch, len);
+                                    let _ = tx.send(Ok(ready)).await;
                                 }
                                 return;
                             }
                             Err(e) => {
                                 if !batch.is_empty() {
-                                    let _ = tx.send(Ok(std::mem::take(&mut batch))).await;
+                                    let len = batch.len();
+                                    let ready = guard.transfer_front(&mut batch, len);
+                                    let _ = tx.send(Ok(ready)).await;
                                 }
                                 let _ = tx.send(Err(e)).await;
                                 return;
@@ -173,7 +209,7 @@ impl<B: Send + 'static> Pipe<B> {
             });
 
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::TaskResultReceiver::new(rx, handle.abort_handle()),
+                crate::channel::ChargedItemReceiver::new(rx, handle.abort_handle()),
             )))
         })
     }

@@ -155,16 +155,6 @@ impl<B: Send + 'static> Pipe<B> {
         Self::from_plan(PlanNode::binary(left, right, build))
     }
 
-    pub(crate) fn from_nary(
-        inputs: Vec<Arc<PlanNode>>,
-        build: impl Fn(Vec<Box<dyn StepOperator>>) -> Box<dyn StepOperator> + Send + Sync + 'static,
-    ) -> Self {
-        Self::from_plan(PlanNode::nary(inputs, move |children, _ctx| {
-            build(children)
-        }))
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_nary_with_ctx(
         inputs: Vec<Arc<PlanNode>>,
         build: impl Fn(Vec<Box<dyn StepOperator>>, &MaterializeCtx<'_>) -> Box<dyn StepOperator>

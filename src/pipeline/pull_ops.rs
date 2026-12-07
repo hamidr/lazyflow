@@ -7,7 +7,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::budget::{ChargeGuard, Charged, MemoryContext, Sizer};
+use crate::budget::{ChargeGuard, Charged, ChargedChunk, MemoryContext, Sizer};
 use crate::pull::PipeError;
 use crate::trampoline::{
     AnyChunk, PlanNode, PullDriver, StepAction, StepGuard, StepInput, StepOperator, drop_operator,
@@ -801,8 +801,9 @@ type BranchReceiver<T> = tokio::sync::mpsc::Receiver<BranchItem<T>>;
 
 type Branch<T> = (BranchReceiver<T>, Arc<SharedAbort>);
 
-pub(super) type StartFanOut<T> =
-    Box<dyn FnOnce(BranchSenders<T>) -> tokio::task::AbortHandle + Send>;
+pub(super) type StartFanOut<T> = Box<
+    dyn FnOnce(BranchSenders<T>, Option<Arc<MemoryContext>>) -> tokio::task::AbortHandle + Send,
+>;
 
 pub(super) struct LazyBranches<T> {
     receivers: std::sync::Mutex<Vec<Option<BranchReceiver<T>>>>,
@@ -839,10 +840,10 @@ impl<T: Send + 'static> LazyBranches<T> {
         }
     }
 
-    fn claim(&self, idx: usize) -> Branch<T> {
+    fn claim(&self, idx: usize, budget: Option<Arc<MemoryContext>>) -> Branch<T> {
         let source = self.source.get_or_init(|| {
             let (start, senders) = self.unstarted.lock().unwrap().take().unwrap();
-            SharedAbort::new(start(senders))
+            SharedAbort::new(start(senders, budget))
         });
         let rx = self.receivers.lock().unwrap()[idx]
             .take()
@@ -863,8 +864,8 @@ pub(super) struct BranchClaim<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> BranchClaim<T> {
-    pub(super) fn claim(&self) -> Branch<T> {
-        self.branches.claim(self.idx)
+    pub(super) fn claim(&self, budget: Option<Arc<MemoryContext>>) -> Branch<T> {
+        self.branches.claim(self.idx, budget)
     }
 }
 
@@ -893,13 +894,23 @@ async fn send_to_open<T: Clone>(
 
 pub(super) fn start_broadcast<B: Clone + Send + Sync + 'static>(
     source_plan: Arc<PlanNode>,
-) -> StartFanOut<Arc<Vec<B>>> {
-    Box::new(move |mut senders| {
-        let mut root = PullDriver::<B>::from_plan(&source_plan);
+) -> StartFanOut<Arc<ChargedChunk<B>>> {
+    Box::new(move |mut senders, budget| {
+        let mut root = PullDriver::<B>::from_plan_with_budget(&source_plan, budget);
+        let effective_budget = root.budget().cloned();
+        let sizer = effective_budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
         let handle = tokio::spawn(async move {
             let run = crate::panic::catch_panic(async {
                 while let Some(chunk) = root.next_chunk().await? {
-                    if send_to_open(&mut senders, &Ok(Arc::new(chunk))).await == 0 {
+                    let charged = Arc::new(ChargedChunk::charge(
+                        chunk,
+                        effective_budget.clone(),
+                        &sizer,
+                    )?);
+                    if send_to_open(&mut senders, &Ok(charged)).await == 0 {
                         return Ok(());
                     }
                 }
@@ -917,10 +928,15 @@ pub(super) fn start_broadcast<B: Clone + Send + Sync + 'static>(
 pub(super) fn start_partition<B: Send + 'static>(
     source_plan: Arc<PlanNode>,
     key: impl Fn(&B) -> u64 + Send + Sync + 'static,
-) -> StartFanOut<Vec<B>> {
-    Box::new(move |mut senders| {
+) -> StartFanOut<ChargedChunk<B>> {
+    Box::new(move |mut senders, budget| {
         let n = senders.len();
-        let mut root = PullDriver::<B>::from_plan(&source_plan);
+        let mut root = PullDriver::<B>::from_plan_with_budget(&source_plan, budget);
+        let effective_budget = root.budget().cloned();
+        let sizer = effective_budget
+            .as_ref()
+            .map(|ctx| ctx.sizer_for::<B>())
+            .unwrap_or(Sizer::SizeOf);
         let handle = tokio::spawn(async move {
             let run = crate::panic::catch_panic(async {
                 let mut buckets: Vec<Vec<B>> = (0..n).map(|_| Vec::new()).collect();
@@ -932,7 +948,9 @@ pub(super) fn start_partition<B: Send + 'static>(
                     for (slot, bucket) in senders.iter_mut().zip(buckets.iter_mut()) {
                         let batch = std::mem::take(bucket);
                         if let (Some(tx), false) = (slot.as_ref(), batch.is_empty()) {
-                            if tx.send(Ok(batch)).await.is_err() {
+                            let charged =
+                                ChargedChunk::charge(batch, effective_budget.clone(), &sizer)?;
+                            if tx.send(Ok(charged)).await.is_err() {
                                 *slot = None;
                             }
                         }
@@ -1116,12 +1134,12 @@ where
 }
 
 pub(super) struct PartitionReceiver<B: Send + 'static> {
-    inner: Arc<tokio::sync::Mutex<BranchReceiver<Vec<B>>>>,
+    inner: Arc<tokio::sync::Mutex<BranchReceiver<ChargedChunk<B>>>>,
     _abort: Arc<SharedAbort>,
 }
 
 impl<B: Send + 'static> PartitionReceiver<B> {
-    pub(super) fn new(inner: BranchReceiver<Vec<B>>, abort: Arc<SharedAbort>) -> Self {
+    pub(super) fn new(inner: BranchReceiver<ChargedChunk<B>>, abort: Arc<SharedAbort>) -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             _abort: abort,
@@ -1137,7 +1155,7 @@ impl<B: Send + 'static> StepOperator for PartitionReceiver<B> {
                 StepAction::Await(Box::pin(async move {
                     let mut rx = inner.lock_owned().await;
                     match rx.recv().await {
-                        Some(Ok(chunk)) => Ok(Some(pack_chunk(chunk))),
+                        Some(Ok(chunk)) => Ok(Some(pack_chunk(chunk.into_inner()))),
                         Some(Err(e)) => Err(e.into_pipe_error()),
                         None => Ok(None),
                     }
@@ -1264,12 +1282,12 @@ impl SharedAbort {
 }
 
 pub(super) struct BroadcastReceiver<B> {
-    rx: Arc<tokio::sync::Mutex<BranchReceiver<Arc<Vec<B>>>>>,
+    rx: Arc<tokio::sync::Mutex<BranchReceiver<Arc<ChargedChunk<B>>>>>,
     _abort: Arc<SharedAbort>,
 }
 
 impl<B: Send + 'static> BroadcastReceiver<B> {
-    pub(super) fn new(rx: BranchReceiver<Arc<Vec<B>>>, abort: Arc<SharedAbort>) -> Self {
+    pub(super) fn new(rx: BranchReceiver<Arc<ChargedChunk<B>>>, abort: Arc<SharedAbort>) -> Self {
         Self {
             rx: Arc::new(tokio::sync::Mutex::new(rx)),
             _abort: abort,
@@ -1287,8 +1305,8 @@ impl<B: Clone + Send + Sync + 'static> StepOperator for BroadcastReceiver<B> {
                     match guard.recv().await {
                         Some(Ok(arc)) => {
                             let vec = match Arc::try_unwrap(arc) {
-                                Ok(v) => v,
-                                Err(arc) => (*arc).clone(),
+                                Ok(charged) => charged.into_inner(),
+                                Err(arc) => arc.as_slice().to_vec(),
                             };
                             Ok(Some(pack_chunk(vec)))
                         }

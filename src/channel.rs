@@ -6,6 +6,7 @@
 //! Used internally by `Pipe::prefetch`, `Pipe::merge`, and
 //! `Pipe::broadcast`.
 
+use crate::budget::{ChargedChunk, ChargedItem};
 use crate::pull::{ChunkFut, PipeError, PullOperator};
 
 /// Create a bounded channel that transports chunks of `B`.
@@ -167,6 +168,76 @@ impl<B: Send + 'static> PullOperator<B> for ChunkResultReceiver<B> {
         Box::pin(async move {
             match self.rx.recv().await {
                 Some(Ok(chunk)) => Ok(Some(chunk)),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+/// Receives `Result<ChargedChunk<B>, PipeError>` chunks from background tasks.
+/// Releases each chunk's memory charge on receive or drop, and aborts the
+/// coordinator task on drop.
+pub(crate) struct ChargedChunkReceiver<B> {
+    rx: tokio::sync::mpsc::Receiver<Result<ChargedChunk<B>, PipeError>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl<B> ChargedChunkReceiver<B> {
+    pub(crate) fn new(
+        rx: tokio::sync::mpsc::Receiver<Result<ChargedChunk<B>, PipeError>>,
+        abort: tokio::task::AbortHandle,
+    ) -> Self {
+        Self { rx, abort }
+    }
+}
+
+impl<B> Drop for ChargedChunkReceiver<B> {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+impl<B: Send + 'static> PullOperator<B> for ChargedChunkReceiver<B> {
+    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
+        Box::pin(async move {
+            match self.rx.recv().await {
+                Some(Ok(chunk)) => Ok(Some(chunk.into_inner())),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+/// Receives `Result<ChargedItem<B>, PipeError>` items from a background task.
+/// Releases each item's memory charge on receive or drop, and aborts the
+/// background task on drop.
+pub(crate) struct ChargedItemReceiver<B> {
+    rx: tokio::sync::mpsc::Receiver<Result<ChargedItem<B>, PipeError>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl<B> ChargedItemReceiver<B> {
+    pub(crate) fn new(
+        rx: tokio::sync::mpsc::Receiver<Result<ChargedItem<B>, PipeError>>,
+        abort: tokio::task::AbortHandle,
+    ) -> Self {
+        Self { rx, abort }
+    }
+}
+
+impl<B> Drop for ChargedItemReceiver<B> {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+impl<B: Send + 'static> PullOperator<B> for ChargedItemReceiver<B> {
+    fn next_chunk(&mut self) -> ChunkFut<'_, B> {
+        Box::pin(async move {
+            match self.rx.recv().await {
+                Some(Ok(item)) => Ok(Some(vec![item.into_inner()])),
                 Some(Err(e)) => Err(e),
                 None => Ok(None),
             }

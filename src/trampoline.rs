@@ -568,7 +568,6 @@ impl<B: Send + 'static> PullDriver<B> {
         driver
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn budget(&self) -> Option<&Arc<MemoryContext>> {
         self.budget.as_ref()
     }

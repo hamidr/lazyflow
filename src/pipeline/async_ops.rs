@@ -5,6 +5,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::budget::{ChargeGuard, Charged, ChargedItem, MemoryContext, Sizer};
 use crate::pull::PipeError;
 use crate::task::OwnedTask;
 use crate::trampoline::{ExternalPullStep, PullDriver};
@@ -190,22 +191,32 @@ impl<B: Send + 'static> Pipe<B> {
     ) -> Pipe<C> {
         let f = Arc::new(f);
         let concurrency = concurrency.max(1);
-        Pipe::from_unary(self.plan, move |child| {
-            let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<C, PipeError>>(concurrency);
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            let (out_tx, out_rx) =
+                tokio::sync::mpsc::channel::<Result<ChargedItem<C>, PipeError>>(concurrency);
             let root = PullDriver::<B>::new(child);
             let f = Arc::clone(&f);
+            let budget = mctx.budget_cloned();
+            let in_sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
+            let out_sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<C>())
+                .unwrap_or(Sizer::SizeOf);
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
                 crate::panic::report_panic(
                     &report_tx,
-                    ordered_window(root, f, concurrency, out_tx),
+                    ordered_window(root, f, concurrency, out_tx, budget, in_sizer, out_sizer),
                 )
                 .await;
             });
 
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::TaskResultReceiver::new(out_rx, handle.abort_handle()),
+                crate::channel::ChargedItemReceiver::new(out_rx, handle.abort_handle()),
             )))
         })
     }
@@ -225,34 +236,61 @@ impl<B: Send + 'static> Pipe<B> {
     ) -> Pipe<C> {
         let f = Arc::new(f);
         let concurrency = concurrency.max(1);
-        Pipe::from_unary(self.plan, move |child| {
-            let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<C, PipeError>>(concurrency);
+        Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
+            let (out_tx, out_rx) =
+                tokio::sync::mpsc::channel::<Result<ChargedItem<C>, PipeError>>(concurrency);
             let mut root = PullDriver::<B>::new(child);
             let f = Arc::clone(&f);
+            let budget = mctx.budget_cloned();
+            let in_sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
+            let out_sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<C>())
+                .unwrap_or(Sizer::SizeOf);
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
                 crate::panic::report_panic(&report_tx, async move {
                     let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
                     let mut workers = tokio::task::JoinSet::new();
+                    let mut guard = ChargeGuard::new(budget.clone());
+                    let mut pending: VecDeque<Charged<B>> = VecDeque::new();
 
                     loop {
                         match root.next_chunk().await {
                             Ok(Some(chunk)) => {
-                                for item in chunk {
-                                    let f = Arc::clone(&f);
-                                    let sem = Arc::clone(&semaphore);
-                                    let tx = out_tx.clone();
-                                    let permit = match sem.acquire_owned().await {
+                                if let Err(e) = guard.extend_queue(&mut pending, chunk, &in_sizer) {
+                                    pending.clear();
+                                    guard.release_all();
+                                    let _ = out_tx.send(Err(e)).await;
+                                    workers.abort_all();
+                                    return;
+                                }
+                                while !pending.is_empty() {
+                                    let permit = match semaphore.clone().acquire_owned().await {
                                         Ok(p) => p,
                                         Err(_) => {
                                             workers.abort_all();
                                             return;
                                         }
                                     };
+                                    let item = guard.pop_front(&mut pending).unwrap();
+                                    let f = Arc::clone(&f);
+                                    let tx = out_tx.clone();
+                                    let task_budget = budget.clone();
+                                    let task_out_sizer = out_sizer.clone();
                                     workers.spawn(async move {
                                         crate::panic::report_panic(&tx, async {
-                                            let result = f(item).await;
+                                            let result = f(item).await.and_then(|val| {
+                                                ChargedItem::charge(
+                                                    val,
+                                                    task_budget,
+                                                    &task_out_sizer,
+                                                )
+                                            });
                                             let _ = tx.send(result).await;
                                         })
                                         .await;
@@ -277,7 +315,7 @@ impl<B: Send + 'static> Pipe<B> {
             });
 
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::TaskResultReceiver::new(out_rx, handle.abort_handle()),
+                crate::channel::ChargedItemReceiver::new(out_rx, handle.abort_handle()),
             )))
         })
     }
@@ -287,23 +325,34 @@ async fn ordered_window<B, C, F, Fut>(
     mut root: PullDriver<B>,
     f: Arc<F>,
     concurrency: usize,
-    out_tx: tokio::sync::mpsc::Sender<Result<C, PipeError>>,
+    out_tx: tokio::sync::mpsc::Sender<Result<ChargedItem<C>, PipeError>>,
+    budget: Option<Arc<MemoryContext>>,
+    in_sizer: Sizer<B>,
+    out_sizer: Sizer<C>,
 ) where
     B: Send + 'static,
     C: Send + 'static,
     F: Fn(B) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<C, PipeError>> + Send + 'static,
 {
-    let mut window: VecDeque<OwnedTask<Result<C, PipeError>>> = VecDeque::new();
-    let mut items: VecDeque<B> = VecDeque::new();
+    let mut window: VecDeque<OwnedTask<Result<ChargedItem<C>, PipeError>>> = VecDeque::new();
+    let mut guard = ChargeGuard::new(budget.clone());
+    let mut items: VecDeque<Charged<B>> = VecDeque::new();
     let mut upstream_open = true;
     let mut upstream_error = None;
 
     loop {
         while window.len() < concurrency {
-            let Some(item) = items.pop_front() else { break };
+            let Some(item) = guard.pop_front(&mut items) else {
+                break;
+            };
             let f = Arc::clone(&f);
-            window.push_back(OwnedTask::spawn(async move { f(item).await }));
+            let task_budget = budget.clone();
+            let task_out_sizer = out_sizer.clone();
+            window.push_back(OwnedTask::spawn(async move {
+                let val = f(item).await?;
+                ChargedItem::charge(val, task_budget, &task_out_sizer)
+            }));
         }
 
         if upstream_open && items.is_empty() && window.len() < concurrency {
@@ -325,7 +374,15 @@ async fn ordered_window<B, C, F, Fut>(
                 }
             };
             match pulled {
-                Ok(Some(chunk)) => items.extend(chunk),
+                Ok(Some(chunk)) => {
+                    if let Err(e) = guard.extend_queue(&mut items, chunk, &in_sizer) {
+                        items.clear();
+                        guard.release_all();
+                        window.clear();
+                        let _ = out_tx.send(Err(e)).await;
+                        return;
+                    }
+                }
                 Ok(None) => upstream_open = false,
                 Err(e) => {
                     upstream_open = false;
@@ -352,8 +409,8 @@ async fn ordered_window<B, C, F, Fut>(
 }
 
 async fn emit<C>(
-    out_tx: &tokio::sync::mpsc::Sender<Result<C, PipeError>>,
-    done: Result<Result<C, PipeError>, tokio::task::JoinError>,
+    out_tx: &tokio::sync::mpsc::Sender<Result<ChargedItem<C>, PipeError>>,
+    done: Result<Result<ChargedItem<C>, PipeError>, tokio::task::JoinError>,
 ) -> bool {
     let result = done.unwrap_or_else(|e| Err(crate::panic::join_error(e)));
     let keep_going = result.is_ok();

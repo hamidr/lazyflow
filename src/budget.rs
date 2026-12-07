@@ -37,7 +37,6 @@ type ErasedSizer = Box<dyn Any + Send + Sync>;
 type TypedSizer<T> = Arc<dyn Fn(&T) -> usize + Send + Sync>;
 
 /// Resolved per-element sizer stored on a materialized operator.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Sizer<T> {
     SizeOf,
     Custom(TypedSizer<T>),
@@ -52,7 +51,6 @@ impl<T> Clone for Sizer<T> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<T> Sizer<T> {
     pub(crate) fn size_of(&self, value: &T) -> usize {
         match self {
@@ -128,7 +126,6 @@ impl MemoryContext {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sizer_for<T: 'static>(&self) -> Sizer<T> {
         self.sizers
             .get(&TypeId::of::<T>())
@@ -138,7 +135,6 @@ impl MemoryContext {
             .unwrap_or(Sizer::SizeOf)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn charge(&self, bytes: usize) -> Result<(), MemoryExceeded> {
         if bytes == 0 {
             return Ok(());
@@ -146,7 +142,6 @@ impl MemoryContext {
         self.budget.charge(bytes)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release(&self, bytes: usize) {
         if bytes == 0 {
             return;
@@ -157,13 +152,11 @@ impl MemoryContext {
 
 /// RAII guard that tracks bytes charged by an operator and releases any
 /// remaining balance on drop.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ChargeGuard {
     ctx: Option<Arc<MemoryContext>>,
     charged: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl ChargeGuard {
     pub(crate) fn new(ctx: Option<Arc<MemoryContext>>) -> Self {
         Self { ctx, charged: 0 }
@@ -177,6 +170,7 @@ impl ChargeGuard {
         self.ctx.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn charged(&self) -> usize {
         self.charged
     }
@@ -280,6 +274,23 @@ impl ChargeGuard {
         self.release(released);
         out
     }
+
+    pub(crate) fn transfer_front<T>(
+        &mut self,
+        queue: &mut VecDeque<Charged<T>>,
+        count: usize,
+    ) -> ChargedItem<Vec<T>> {
+        let mut out = Vec::with_capacity(count);
+        let mut transferred = 0usize;
+        for item in queue.drain(..count) {
+            let (value, bytes) = item.into_parts();
+            transferred = transferred.saturating_add(bytes);
+            out.push(value);
+        }
+        let moved = transferred.min(self.charged);
+        self.charged -= moved;
+        ChargedItem::from_charged(out, moved, self.ctx.clone())
+    }
 }
 
 impl Drop for ChargeGuard {
@@ -291,13 +302,11 @@ impl Drop for ChargeGuard {
 }
 
 /// Retained element paired with the exact byte count charged for it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Charged<T> {
     pub(crate) value: T,
     pub(crate) bytes: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<T> Charged<T> {
     pub(crate) fn new(value: T, bytes: usize) -> Self {
         Self { value, bytes }
@@ -308,15 +317,74 @@ impl<T> Charged<T> {
     }
 }
 
+/// RAII single-item wrapper for channel-backed operators.
+pub(crate) struct ChargedItem<T> {
+    value: Option<T>,
+    bytes: usize,
+    ctx: Option<Arc<MemoryContext>>,
+}
+
+impl<T> ChargedItem<T> {
+    pub(crate) fn charge(
+        value: T,
+        ctx: Option<Arc<MemoryContext>>,
+        sizer: &Sizer<T>,
+    ) -> Result<Self, PipeError> {
+        match ctx {
+            Some(ctx) => {
+                let bytes = sizer.size_of(&value);
+                ctx.charge(bytes)?;
+                Ok(Self {
+                    value: Some(value),
+                    bytes,
+                    ctx: Some(ctx),
+                })
+            }
+            None => Ok(Self {
+                value: Some(value),
+                bytes: 0,
+                ctx: None,
+            }),
+        }
+    }
+
+    pub(crate) fn from_charged(value: T, bytes: usize, ctx: Option<Arc<MemoryContext>>) -> Self {
+        Self {
+            value: Some(value),
+            bytes,
+            ctx,
+        }
+    }
+
+    pub(crate) fn into_inner(mut self) -> T {
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes > 0 {
+            if let Some(ctx) = self.ctx.take() {
+                ctx.release(bytes);
+            }
+        }
+        self.value.take().expect("ChargedItem already consumed")
+    }
+}
+
+impl<T> Drop for ChargedItem<T> {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes > 0 {
+            if let Some(ctx) = self.ctx.take() {
+                ctx.release(bytes);
+            }
+        }
+    }
+}
+
 /// RAII chunk wrapper for channel-backed operators.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ChargedChunk<B> {
     chunk: Vec<B>,
     bytes: usize,
     ctx: Option<Arc<MemoryContext>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<B> ChargedChunk<B> {
     pub(crate) fn charge(
         chunk: Vec<B>,
@@ -341,8 +409,13 @@ impl<B> ChargedChunk<B> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub(crate) fn as_slice(&self) -> &[B] {
+        &self.chunk
     }
 
     pub(crate) fn into_inner(mut self) -> Vec<B> {

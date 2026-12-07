@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::budget::{ChargedChunk, MemoryContext, Sizer};
 use crate::pull::{PipeError, PullZip};
 use crate::trampoline::{ExternalPullStep, PullDriver};
 
@@ -16,7 +17,9 @@ use super::pull_ops::{
 
 pub(crate) async fn drain_to_channel<B: Send + 'static>(
     root: &mut PullDriver<B>,
-    tx: &tokio::sync::mpsc::Sender<Result<Vec<B>, PipeError>>,
+    tx: &tokio::sync::mpsc::Sender<Result<ChargedChunk<B>, PipeError>>,
+    budget: Option<Arc<MemoryContext>>,
+    sizer: &Sizer<B>,
 ) {
     loop {
         let result = tokio::select! {
@@ -25,7 +28,14 @@ pub(crate) async fn drain_to_channel<B: Send + 'static>(
         };
         match result {
             Ok(Some(chunk)) => {
-                if tx.send(Ok(chunk)).await.is_err() {
+                let charged = match ChargedChunk::charge(chunk, budget.clone(), sizer) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                };
+                if tx.send(Ok(charged)).await.is_err() {
                     break;
                 }
             }
@@ -45,14 +55,21 @@ impl<B: Send + 'static> Pipe<B> {
     /// Backpressure: the task awaits when the buffer is full.
     /// Task is cancelled when Pipe is dropped.
     pub fn prefetch(self, n: usize) -> Self {
-        Self::from_unary(self.plan, move |child| {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(n.max(1));
+        Self::from_unary_with_ctx(self.plan, move |child, mctx| {
+            let (tx, rx) =
+                tokio::sync::mpsc::channel::<Result<ChargedChunk<B>, PipeError>>(n.max(1));
             let mut root = PullDriver::<B>::new(child);
+            let budget = mctx.budget_cloned();
+            let sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
             let handle = tokio::spawn(async move {
-                crate::panic::report_panic(&tx, drain_to_channel(&mut root, &tx)).await;
+                crate::panic::report_panic(&tx, drain_to_channel(&mut root, &tx, budget, &sizer))
+                    .await;
             });
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::ChunkResultReceiver::new(rx, handle.abort_handle()),
+                crate::channel::ChargedChunkReceiver::new(rx, handle.abort_handle()),
             )))
         })
     }
@@ -70,16 +87,27 @@ impl<B: Send + 'static> Pipe<B> {
         }
 
         let plans: Vec<_> = pipes.into_iter().map(|p| p.plan).collect();
-        Self::from_nary(plans, move |ops| {
+        Self::from_nary_with_ctx(plans, move |ops, mctx| {
             let (merged_tx, merged_rx) =
-                tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(ops.len().max(1));
+                tokio::sync::mpsc::channel::<Result<ChargedChunk<B>, PipeError>>(ops.len().max(1));
+            let budget = mctx.budget_cloned();
+            let sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
             let mut handles = Vec::with_capacity(ops.len());
 
             for op in ops {
                 let tx = merged_tx.clone();
                 let mut root = PullDriver::<B>::new(op);
+                let task_budget = budget.clone();
+                let task_sizer = sizer.clone();
                 let h = tokio::spawn(async move {
-                    crate::panic::report_panic(&tx, drain_to_channel(&mut root, &tx)).await;
+                    crate::panic::report_panic(
+                        &tx,
+                        drain_to_channel(&mut root, &tx, task_budget, &task_sizer),
+                    )
+                    .await;
                 });
                 handles.push(h.abort_handle());
             }
@@ -87,7 +115,7 @@ impl<B: Send + 'static> Pipe<B> {
 
             Box::new(GuardedStep {
                 inner: Some(Box::new(ExternalPullStep::new(Box::new(
-                    crate::channel::ChunkResultReceiver::new(merged_rx, handles.remove(0)),
+                    crate::channel::ChargedChunkReceiver::new(merged_rx, handles.remove(0)),
                 )))),
                 _guards: handles,
             })
@@ -124,8 +152,8 @@ impl<B: Send + 'static> Pipe<B> {
         LazyBranches::split(n, buffer_size, start_broadcast::<B>(self.plan))
             .into_iter()
             .map(|branch| {
-                Pipe::from_leaf(move || {
-                    let (rx, abort) = branch.claim();
+                Pipe::from_leaf_with_ctx(move |mctx| {
+                    let (rx, abort) = branch.claim(mctx.budget_cloned());
                     Box::new(BroadcastReceiver::new(rx, abort))
                 })
             })
@@ -235,8 +263,8 @@ impl<B: Send + 'static> Pipe<B> {
         LazyBranches::split(n, buffer_size, start_partition(self.plan, key))
             .into_iter()
             .map(|branch| {
-                Pipe::from_leaf(move || {
-                    let (rx, abort) = branch.claim();
+                Pipe::from_leaf_with_ctx(move |mctx| {
+                    let (rx, abort) = branch.claim(mctx.budget_cloned());
                     Box::new(PartitionReceiver::new(rx, abort))
                 })
             })
@@ -266,9 +294,13 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
         let max_open = max_open.max(1);
         Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
             let (out_tx, out_rx) =
-                tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(max_open);
+                tokio::sync::mpsc::channel::<Result<ChargedChunk<B>, PipeError>>(max_open);
             let mut outer = PullDriver::<Pipe<B>>::new(child);
             let budget = mctx.budget_cloned();
+            let sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -289,11 +321,18 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                                     };
                                     let tx = out_tx.clone();
                                     let inner_budget = budget.clone();
+                                    let inner_sizer = sizer.clone();
                                     tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
                                             let mut driver =
-                                                pipe.into_driver_with_budget(inner_budget);
-                                            drain_to_channel(&mut driver, &tx).await;
+                                                pipe.into_driver_with_budget(inner_budget.clone());
+                                            drain_to_channel(
+                                                &mut driver,
+                                                &tx,
+                                                inner_budget,
+                                                &inner_sizer,
+                                            )
+                                            .await;
                                         })
                                         .await;
                                         drop(permit);
@@ -312,7 +351,7 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
             });
 
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::ChunkResultReceiver::new(out_rx, handle.abort_handle()),
+                crate::channel::ChargedChunkReceiver::new(out_rx, handle.abort_handle()),
             )))
         })
     }
@@ -327,9 +366,14 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
     /// Mirrors FS2's `parJoinUnbounded`.
     pub fn par_join_unbounded(self) -> Pipe<B> {
         Pipe::from_unary_with_ctx(self.plan, move |child, mctx| {
-            let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Vec<B>, PipeError>>(16);
+            let (out_tx, out_rx) =
+                tokio::sync::mpsc::channel::<Result<ChargedChunk<B>, PipeError>>(16);
             let mut outer = PullDriver::<Pipe<B>>::new(child);
             let budget = mctx.budget_cloned();
+            let sizer = budget
+                .as_ref()
+                .map(|ctx| ctx.sizer_for::<B>())
+                .unwrap_or(Sizer::SizeOf);
 
             let handle = tokio::spawn(async move {
                 let report_tx = out_tx.clone();
@@ -344,11 +388,18 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
                                 for pipe in pipes {
                                     let tx = out_tx.clone();
                                     let inner_budget = budget.clone();
+                                    let inner_sizer = sizer.clone();
                                     tokio::spawn(async move {
                                         crate::panic::report_panic(&tx, async {
                                             let mut inner =
-                                                pipe.into_driver_with_budget(inner_budget);
-                                            drain_to_channel(&mut inner, &tx).await;
+                                                pipe.into_driver_with_budget(inner_budget.clone());
+                                            drain_to_channel(
+                                                &mut inner,
+                                                &tx,
+                                                inner_budget,
+                                                &inner_sizer,
+                                            )
+                                            .await;
                                         })
                                         .await;
                                     });
@@ -366,7 +417,7 @@ impl<B: Send + 'static> Pipe<Pipe<B>> {
             });
 
             Box::new(ExternalPullStep::new(Box::new(
-                crate::channel::ChunkResultReceiver::new(out_rx, handle.abort_handle()),
+                crate::channel::ChargedChunkReceiver::new(out_rx, handle.abort_handle()),
             )))
         })
     }
